@@ -104,6 +104,7 @@ add_library(dr_analysis STATIC
     src/analysis/embedded_data.c
     src/analysis/smc.c
     src/analysis/native_functions.c
+    src/analysis/function_discovery.c
 )
 target_include_directories(dr_analysis PUBLIC ${DOLRECOMP_SRC})
 target_link_libraries(dr_analysis PUBLIC dr_frontend)
@@ -166,6 +167,10 @@ add_test(NAME cross_check COMMAND test_cross_check)
 add_executable(test_dol tests/test_dol.c)
 target_link_libraries(test_dol PRIVATE dr_frontend)
 add_test(NAME dol COMMAND test_dol)
+
+add_executable(test_function_discovery tests/test_function_discovery.c)
+target_link_libraries(test_function_discovery PRIVATE dr_analysis)
+add_test(NAME function_discovery COMMAND test_function_discovery)
 
 add_executable(test_ipl tests/test_ipl.c)
 target_link_libraries(test_ipl PRIVATE dr_frontend)
