@@ -10,7 +10,8 @@ typedef struct {
     u8 kind;
     const DrNativeSymbol* helper;
 } DrNativeRelocation;
-enum { DR_NATIVE_ADDR16_LO=4, DR_NATIVE_ADDR16_HA=6, DR_NATIVE_REL24=10 };
+enum { DR_NATIVE_ADDR16_LO=4, DR_NATIVE_ADDR16_HI=5, DR_NATIVE_ADDR16_HA=6,
+       DR_NATIVE_REL24=10, DR_NATIVE_REL14=11 };
 typedef enum { DR_NATIVE_REL_NO_TRANSITION, DR_NATIVE_REL_LINK, DR_NATIVE_REL_UNLINK } DrNativeRelAction;
 
 typedef struct {

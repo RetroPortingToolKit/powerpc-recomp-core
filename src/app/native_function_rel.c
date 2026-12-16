@@ -34,10 +34,24 @@ static bool record_relocation(void* user,const RELRelocation* patch) {
     if(!patch->type)return true;
     if(patch->offset>=text->size || data->operand_count==text->size/4u)return false;
     const u32 offset=patch->offset&~3u;
-    const u32 opcode=read_word(text->data+offset)>>26;
+    const u32 word=read_word(text->data+offset);
+    const u32 opcode=word>>26;
+    if(patch->type==DR_NATIVE_REL14) {
+        /* A relative branch within one section is independent of its load
+         * address. Resolve it on the private compiler image, then guard the
+         * entire linked instruction in the live module. */
+        const s64 delta=(s64)patch->target_offset-offset;
+        if(opcode!=16 || (word&2u) || patch->offset!=offset ||
+           patch->module_id!=data->module->module_id || patch->target_section!=text->index ||
+           patch->target_offset>=text->size || (patch->target_offset&3u) ||
+           delta < -0x8000 || delta > 0x7ffc)return false;
+        write_be32(text->owned_data+offset,(word&0xffff0003u)|((u32)delta&0xfffcu));
+    }
     const bool allowed=(patch->type==DR_NATIVE_ADDR16_LO && (patch->offset&3u)==2 &&
-                        (opcode==13 || opcode==14 || (opcode>=32 && opcode<=55))) ||
-                       (patch->type==DR_NATIVE_ADDR16_HA && (patch->offset&3u)==2 && opcode==15) ||
+                        (opcode==13 || opcode==14 || opcode==24 || (opcode>=32 && opcode<=55))) ||
+                       ((patch->type==DR_NATIVE_ADDR16_HA || patch->type==DR_NATIVE_ADDR16_HI) &&
+                        (patch->offset&3u)==2 && opcode==15) ||
+                       patch->type==DR_NATIVE_REL14 ||
                        (patch->type==DR_NATIVE_REL24 && (patch->offset&3u)==0 && opcode==18);
     if(!allowed) {
         fprintf(stderr,"REL %u has unsupported executable relocation %u at %08X\n",
@@ -220,10 +234,18 @@ int dr_native_function_rel_main(int argc,char** argv) {
     if(ok) {
         qsort(data.operands,data.operand_count,sizeof(*data.operands),compare_relocations);
         for(size_t i=0;i<data.operand_count;++i) {
-            data.operands[i].operand=(u32)i;
             if(i && data.operands[i-1].address==data.operands[i].address)ok=false;
         }
         if(!ok)fprintf(stderr,"REL %u has duplicate instruction relocations\n",rel.module_id);
+        /* Keep static branches in the duplicate check but out of live masks. */
+        size_t live=0;
+        for(size_t i=0;i<data.operand_count;++i) {
+            if(data.operands[i].kind==DR_NATIVE_REL14)continue;
+            data.operands[live]=data.operands[i];
+            data.operands[live].operand=(u32)live;
+            ++live;
+        }
+        data.operand_count=live;
     }
     if(ok)ok=make_dir_tree(argv[4]) && emit_rel(&data,&symbols,argv[4]);
     if(input)fclose(input);

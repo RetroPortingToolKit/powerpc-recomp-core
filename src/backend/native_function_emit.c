@@ -510,6 +510,11 @@ static void emit_body(FILE* out, const PPCInst* in, bool checked, const NativeRe
         emit_record(out, in->rc, in->rD);
         return;
     case PPC_OP_ORI: case PPC_OP_ORIS: case PPC_OP_XORI: case PPC_OP_XORIS: {
+        if(relocation) {
+            fprintf(out,"    r[%u] = r[%u] | (DR_NATIVE_OPERAND(%u) & 0xffffu);\n",
+                    in->rA,in->rS,relocation->operand);
+            return;
+        }
         const bool upper = in->op == PPC_OP_ORIS || in->op == PPC_OP_XORIS;
         const bool xored = in->op == PPC_OP_XORI || in->op == PPC_OP_XORIS;
         fprintf(out, "    r[%u] = r[%u] %c 0x%08Xu;\n", in->rA, in->rS, xored ? '^' : '|',
@@ -860,8 +865,9 @@ bool dr_emit_native_function(FILE* out, const DrNativeSymbols* symbols,
         const u32 primary=in->raw>>26;
         switch(relocation->kind) {
         case DR_NATIVE_ADDR16_LO:
-            if(primary!=13u && primary!=14u && (primary<32u || primary>55u))return false;
+            if(primary!=13u && primary!=14u && primary!=24u && (primary<32u || primary>55u))return false;
             break;
+        case DR_NATIVE_ADDR16_HI:
         case DR_NATIVE_ADDR16_HA:
             if(in->op!=PPC_OP_ADDIS)return false;
             break;
