@@ -305,7 +305,7 @@ static bool writer_before(const Image* image, u32 first, u32 at, PPCOpcode op, u
 
 /* Recovers `cmplwi rI,N; ...; slwi rJ,rI,2; lis/addi rT,table; lwzx rX,rT,rJ;
  * mtctr rX; bctr` and pushes the targets inside [first, limit). */
-static bool recover_table(Image* image, u32 first, u32 limit, u32 bctr) {
+static bool recover_table(Image* image, u32 first, u32 limit, u32 bctr, bool probe) {
     PPCInst mtctr = {0}, load;
     u32 at_mtctr = 0, at_load;
     bool found = false;
@@ -342,11 +342,17 @@ static bool recover_table(Image* image, u32 first, u32 limit, u32 bctr) {
         writer_before(image, first, at_scale, PPC_OP_CMPLI, scale.rS, &compare, &at_compare))
         count = (u32)compare.uimm + 1u;
 
+    /* Without a known caller, require a bounded switch and forward cases.
+     * An open-ended list of code pointers could be a vtable. */
+    if (probe && (!count || in_table(image, table)))
+        return false;
     const u32 bound = count ? count : MAX_TABLE_ENTRIES;
     u32 valid = 0;
     for (; valid < bound && valid < MAX_TABLE_ENTRIES; ++valid) {
         u32 target;
         if (!read_word(image, table + valid * 4u, &target) || target & 3u || target < first || target >= limit)
+            break;
+        if (probe && target <= bctr)
             break;
         if (!count && valid && in_table(image, table + valid * 4u))
             break;
@@ -355,6 +361,8 @@ static bool recover_table(Image* image, u32 first, u32 limit, u32 bctr) {
         return false;
     if (!add_table(image, table, valid))
         return false;
+    if (probe)
+        return true;
     for (u32 i = 0; i < valid; ++i) {
         u32 target;
         read_word(image, table + i * 4u, &target);
@@ -414,7 +422,7 @@ static u32 walk(Image* image, u32 start, u32 limit, u32 mark, bool* changed) {
             if (in.lk || !always)
                 push(&image->work, a + 4u);
             else
-                recover_table(image, start, limit, a);
+                recover_table(image, start, limit, a, false);
             break;
         case PPC_OP_RFI:
             break;
@@ -483,6 +491,28 @@ static void seed_calls_and_prologues(Image* image) {
             }
             if (is_prologue(raw) && entry_shape(image, a))
                 add_boundary(image, a, ORIGIN_PROLOGUE);
+        }
+    }
+}
+
+/* A leaf reached only through a function pointer has no strong seed. Its
+ * switch targets can look like function pointers in the very pass that
+ * finds the leaf. Exclude verified table words before admitting those
+ * pointers. Only the subsequent control-flow walk emits table symbols. */
+static void probe_uncovered_switches(Image* image, const u8* covered) {
+    for (size_t t = 0; t < image->text_count; ++t) {
+        const Range* r = &image->text[t];
+        u32 first = r->address;
+        const u32 base = text_index(image, first);
+        for (u32 off = 0; off < r->size; off += 4u) {
+            const u32 a = r->address + off;
+            const u32 raw = be32(r->bytes + off);
+            if (!covered[base + off / 4u] && raw == 0x4E800420u && a > first) {
+                const u32 limit = next_boundary(image, a, ORIGIN_SEED | ORIGIN_HELPER);
+                recover_table(image, first, limit, a, true);
+            }
+            if (covered[base + off / 4u] || !raw || is_terminator(raw))
+                first = a + 4u;
         }
     }
 }
@@ -601,7 +631,10 @@ bool dr_discover_functions(const DOLFile* dol, DrNativeSymbols* result, DrDiscov
         if (tails)
             continue;
         mark_coverage(&image, covered);
+        const size_t reached_tables = image.table_count;
+        probe_uncovered_switches(&image, covered);
         bool added = seed_pointers(&image, covered);
+        image.table_count = reached_tables;
         if (!added)
             added = seed_gaps(&image, covered);
         if (!weak)
