@@ -703,10 +703,12 @@ static void emit_call_return_check(FILE* out,u32 site) {
 }
 
 static void emit_transfer(FILE* out, const PPCInst* in, DrNativeTransfer edge,
-                          const DrNativeEmission* emission, const NativeRegisters* regs) {
+                          const DrNativeEmission* emission, const NativeRegisters* regs,
+                          const u32* returns, size_t return_count) {
     if(edge.kind==DR_NATIVE_SAVE_RESTORE && fpr_helper(edge.symbol))emit_fp_check(out,in,regs);
     const bool conditional = in->op != PPC_OP_B && in->bo != 20u;
-    const bool indirect = edge.kind == DR_NATIVE_BRANCH_INDIRECT || edge.kind == DR_NATIVE_CALL_INDIRECT;
+    const bool indirect = edge.kind == DR_NATIVE_BRANCH_INDIRECT || edge.kind == DR_NATIVE_CALL_INDIRECT ||
+                          (edge.kind == DR_NATIVE_RETURN && return_count);
     if (indirect)
         fprintf(out, "    { u32 target = %s & ~3u;\n", in->op == PPC_OP_BCLR ? "lr" : "ctr");
     if (in->lk)
@@ -716,7 +718,7 @@ static void emit_transfer(FILE* out, const PPCInst* in, DrNativeTransfer edge,
     switch (edge.kind) {
     case DR_NATIVE_CAPTURE_PC:
         break;
-    case DR_NATIVE_BRANCH_LOCAL:
+    case DR_NATIVE_CALL_INTERIOR: case DR_NATIVE_BRANCH_LOCAL:
         if (edge.local_back_edge)
             emit_fuel_check(out, edge.target, regs);
         fprintf(out, "    goto loc_%08X;\n", edge.target);
@@ -752,6 +754,9 @@ static void emit_transfer(FILE* out, const PPCInst* in, DrNativeTransfer edge,
         }
         break;
     case DR_NATIVE_RETURN:
+        /* An assembly helper can return within the current register frame.
+         * Only known link addresses qualify. Other LR values leave normally. */
+        emit_local_switch(out,in->address,returns,return_count,regs);
         emit_publish(out,regs);
         emit_return(out,in,emission->rel_action);
         break;
@@ -915,12 +920,15 @@ bool dr_emit_native_function(FILE* out, const DrNativeSymbols* symbols,
      * observers or a REL transition whose operand is captured at entry. */
     const bool continuable=emission->rel_action==DR_NATIVE_REL_NO_TRANSITION &&
         !emission->observe_entry && !emission->observe_scope;
-    u32* points=calloc(count, sizeof(*points));
+    u32* points=calloc(count, 2 * sizeof(*points));
     if (!points) {
         free(leaders);
         return false;
     }
     size_t point_count=0;
+    u32* returns=points+count;
+    size_t return_count=0;
+    bool local_calls=false;
     size_t next_relocation=0;
     for (u32 i = 0; i < count; ++i) {
         const PPCInst* in = &instructions[i];
@@ -933,6 +941,7 @@ bool dr_emit_native_function(FILE* out, const DrNativeSymbols* symbols,
             if(i+1<count)leaders[i+1]|=BLOCK_START;
         }
         if (in->address != function->address + i*4u || in->embedded_data) {
+            free(points);
             free(leaders);
             return false;
         }
@@ -951,8 +960,16 @@ bool dr_emit_native_function(FILE* out, const DrNativeSymbols* symbols,
         const DrNativeTransfer edge = dr_native_transfer(symbols, function, in);
         if (edge.kind == DR_NATIVE_SAVE_RESTORE)
             include_spill_registers(&registers,edge.symbol);
-        if (edge.kind == DR_NATIVE_BRANCH_LOCAL)
+        if (edge.kind == DR_NATIVE_BRANCH_LOCAL || edge.kind == DR_NATIVE_CALL_INTERIOR)
             leaders[(edge.target - function->address)/4u] |= BLOCK_START | BRANCH_TARGET;
+        if (edge.kind == DR_NATIVE_CALL_INTERIOR) {
+            local_calls=true;
+            if (i+1 < count) {
+                leaders[i+1] |= BRANCH_TARGET;
+                returns[return_count++]=in->address+4u;
+                if (continuable) points[point_count++]=in->address+4u;
+            }
+        }
         if (edge.kind != DR_NATIVE_STRAIGHT_LINE && i+1 < count)
             leaders[i+1] |= BLOCK_START;
         if (continuable && (edge.kind == DR_NATIVE_CALL_FUNCTION || edge.kind == DR_NATIVE_CALL_INDIRECT) &&
@@ -972,7 +989,7 @@ bool dr_emit_native_function(FILE* out, const DrNativeSymbols* symbols,
             leaders[(points[i]-function->address)/4u]|=RESUMABLE;
         for(u32 i=0;i<count;++i) {
             const DrNativeTransfer edge=dr_native_transfer(symbols,function,instructions+i);
-            if(edge.kind==DR_NATIVE_BRANCH_LOCAL && edge.local_back_edge)
+            if(edge.local_back_edge)
                 leaders[(edge.target-function->address)/4u]|=RESUMABLE;
         }
         for(size_t i=0;i<target_count;++i)
@@ -989,6 +1006,7 @@ bool dr_emit_native_function(FILE* out, const DrNativeSymbols* symbols,
     if (saving_thread) {
         const u32 resume_index=(emission->thread_save_site-function->address)/4u+1u;
         if(resume_index>=count) {
+            free(points);
             free(leaders);
             return false;
         }
@@ -999,9 +1017,12 @@ bool dr_emit_native_function(FILE* out, const DrNativeSymbols* symbols,
     }
     if (emission->rel_action!=DR_NATIVE_REL_NO_TRANSITION)registers.gpr |= native_register(3);
     if (emission->timebase_wait)registers.gpr |= native_register(emission->wait_target_register);
-    NativeRegisterFlow* flow=saving_thread ? NULL :
+    /* The ordinary dataflow graph has no LR edges back from local helpers.
+     * Publish all touched registers in these functions, including on yields. */
+    const bool conservative=saving_thread || local_calls;
+    NativeRegisterFlow* flow=conservative ? NULL :
         native_register_flow(symbols,function,instructions,count,emission);
-    if(!saving_thread && !flow) {
+    if(!conservative && !flow) {
         free(points);
         free(leaders);
         return false;
@@ -1107,7 +1128,7 @@ bool dr_emit_native_function(FILE* out, const DrNativeSymbols* symbols,
         if (edge.kind == DR_NATIVE_STRAIGHT_LINE)
             emit_body(out, in, checked_memory, regs, relocation);
         else
-            emit_transfer(out,in,edge,emission,regs);
+            emit_transfer(out,in,edge,emission,regs,returns,return_count);
     }
     registers.remaining_cycles=0;
     emit_publish(out,regs);

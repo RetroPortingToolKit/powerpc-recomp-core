@@ -238,7 +238,7 @@ DrNativeTransfer dr_native_transfer(const DrNativeSymbols* symbols,
         edge.kind = DR_NATIVE_CALL_FUNCTION;
     } else if (target >= function->address && target - function->address < function->size) {
         edge.kind = in->lk ? DR_NATIVE_CALL_INTERIOR : DR_NATIVE_BRANCH_LOCAL;
-        edge.local_back_edge = !in->lk && target <= in->address;
+        edge.local_back_edge = target <= in->address;
     } else if (!edge.symbol || edge.symbol->kind == DR_NATIVE_JUMP_TABLE ||
                edge.symbol->kind == DR_NATIVE_POTENTIAL_JUMP_TABLE) {
         edge.kind = DR_NATIVE_UNBOUND;
