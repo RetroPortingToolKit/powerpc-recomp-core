@@ -65,7 +65,37 @@ static u32 observed_memory_read(DrNativeCpu* cpu, u32 address, unsigned bytes) {
     return 0xcafeu;
 }
 
+static u32 boundary_read(DrNativeCpu* cpu,u32 ea,unsigned bytes) {
+    if ((ea!=0x80439920u && ea!=0x8043991eu && ea!=0x80439ffeu) ||
+        bytes!=4u || cpu->work!=37u)abort();
+    ++cpu->deadline;
+    return 0xabcdu;
+}
+static void boundary_write(DrNativeCpu* cpu,u32 ea,unsigned bytes,u32 value) {
+    if (value!=0xabcdu) abort();
+    (void)boundary_read(cpu,ea,bytes);
+}
+static bool scalar_owner_edge(void) {
+    static u8 ram[0x43b000], flags[0x43b];
+    static u64 limits[0x43b];
+    flags[0x439]=flags[0x43a]=1;
+    limits[0x439]=((u64)0x439940<<32)|0x439920;
+    limits[0x43a]=((u64)0x43a010<<32)|0x43a000;
+    DrNativeCpu cpu={.mem1=ram,.mem1_size=sizeof(ram),.memory_pages=flags,
+        .mem1_page_ranges=limits,.mem1_page_range_flag=1,.direct_stores=true,
+        .read=boundary_read,.write=boundary_write};
+    dr_native_store32(&cpu,0xc043990cu,0x87654321u,37);
+    if(dr_native_load32(&cpu,0x8043990cu,37)!=0x87654321u || cpu.work)return false;
+    const u32 at[]={0x80439920u,0x8043991eu,0x80439ffeu};
+    for(unsigned i=0;i<3;i++) {
+        dr_native_store32(&cpu,at[i],0xabcdu,37);
+        if(dr_native_load32(&cpu,at[i],37)!=0xabcdu)return false;
+    }
+    return cpu.deadline==6;
+}
+
 static bool native_mem1_access(void) {
+    if (!scalar_owner_edge())return false;
     enum { PAGE_RANGE=1, SHARED_RANGE=2, UNKNOWN_OWNER=4 };
     u8 memory[8192] = {0};
     u8 pages[2] = {0, PAGE_RANGE};
@@ -223,6 +253,8 @@ static void save_probe(DrNativeCpu* cpu,u32 context,u32 pc,void* continuation,co
         fprintf(stderr,"bad scheduler save: context=%08x pc=%08x r14=%08x\n",context,pc,registers[14]);
         abort();
     }
+    for(unsigned i=15;i<32;++i)
+        if(registers[i]!=0xabcd0000u+i || cpu->nonvolatile_fpr[i-14].lane[1]!=i+0.5)abort();
     ++probe->saves;
     probe->continuation=continuation;
     memcpy(probe->nonvolatile_gpr,registers+14,sizeof(probe->nonvolatile_gpr));
@@ -258,6 +290,10 @@ static bool native_scheduler_resume(void) {
     DrNativeCpu cpu={.deadline=UINT64_MAX,.thread_save=save_probe,.system=resume_probe,
                      .resume_landed=resume_landed_probe,.host=&probe};
     cpu.gpr[3]=(u32)-5;
+    for(unsigned i=15;i<32;++i) {
+        cpu.nonvolatile_gpr[i-14]=0xabcd0000u+i;
+        cpu.nonvolatile_fpr[i-14].lane[1]=i+0.5;
+    }
     cpu.fpr[1]=(DrNativeFloat){{1.25,-2.5}};
     cpu.fpr[2]=(DrNativeFloat){{9.5,17.75}};
     dr_native_80004100(&cpu,NULL);
@@ -291,6 +327,8 @@ static bool native_fpu_state(void) {
         memset(&probe,0,sizeof(probe));probe.msr=scenario ? 0x2000u : 0;
         cpu=(DrNativeCpu){.deadline=UINT64_MAX,.system=fpu_system,.fallback=fpu_miss,.host=&probe};
         cpu.gpr[3]=scenario==2 ? 0x2000u : 0;
+        cpu.nonvolatile_gpr[17]=0x76543210u;
+        cpu.nonvolatile_fpr[17].lane[1]=-22.25;
         cpu.fpr[1]=(DrNativeFloat){{1.25,-2.5}};
         cpu.fpr[3]=(DrNativeFloat){{-3.0,-4.0}};
         cpu.nonvolatile_fpr[0]=(DrNativeFloat){{7.0,8.0}};
@@ -301,6 +339,7 @@ static bool native_fpu_state(void) {
         const unsigned expected=scenario==0 ? 1u : scenario==1 ? 4u : 6u;
         if(cpu.instructions!=expected || cpu.frame || probe.reads!=(scenario ? 2u : 1u) ||
            probe.misses!=(scenario==2 ? 0u : 1u) || cpu.gpr[4]!=(scenario ? 8u : 7u))return false;
+        if(cpu.nonvolatile_gpr[17]!=0x76543210u || cpu.nonvolatile_fpr[17].lane[1]!=-22.25)return false;
         if(scenario!=2 && probe.site!=0x80004200u+(scenario ? 16u : 4u))return false;
         if(cpu.nonvolatile_fpr[0].lane[0]!=(scenario ? 1.25 : 7.0) ||
            cpu.nonvolatile_fpr[0].lane[1]!=(scenario ? -2.5 : 8.0))return false;

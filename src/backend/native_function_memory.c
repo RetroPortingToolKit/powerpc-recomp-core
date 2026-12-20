@@ -40,22 +40,41 @@ DR_NATIVE_SLOW void dr_native_write_observed(DrNativeCpu* cpu,u32 ea,unsigned by
     cpu->write(cpu,ea,bytes,value);
 }
 
-/* The ordinary path neither consults tagged byte ranges nor enters the
- * device owner. Cross-page and tagged addresses retain exact observation. */
-static inline u8* dr_native_plain_ram(const DrNativeCpu* cpu,u32 ea,unsigned bytes) {
+/* Keep the six exported helpers out of generated bodies. Within one page
+ * an owner bit is a candidate, not evidence that these bytes are owned. */
+#ifndef DR_NATIVE_WRITE_ONLY_MASK
+#define DR_NATIVE_WRITE_ONLY_MASK 0u
+#endif
+#if DR_NATIVE_WRITE_BOUNDS
+extern bool dr_native_write_overlaps(const DrNativeCpu*,u32,u32,u32);
+#endif
+static inline bool scalar_observed(const DrNativeCpu* cpu,u8 owners,u32 page,u32 offset,u32 limit) {
+#if DR_NATIVE_WRITE_BOUNDS
+    if((owners&DR_NATIVE_WRITE_ONLY_MASK) && !dr_native_write_overlaps(cpu,page,offset,limit))
+        owners&=(u8)~DR_NATIVE_WRITE_ONLY_MASK;
+#endif
+    return dr_native_page_observed(cpu,owners,page,offset,limit);
+}
+/* Optional host observers that never own readable bytes. Never ignore them
+ * in a store, a read/write pointer, or a generated stack span. */
+static inline u8* dr_native_plain_ram(const DrNativeCpu* cpu,u32 ea,unsigned bytes,u8 ignore) {
     const u32 address=(ea&~0x40000000u)-0x80000000u;
     const u64 limit=(u64)address+bytes;
     if (limit>cpu->mem1_size || (address&4095u)>4096u-bytes)
         return NULL;
     const u8* pages=cpu->memory_pages;
-    if (pages && pages[address>>12])
-        return NULL;
+    if (pages) {
+        const u32 page=address>>12;
+        const u8 owners=pages[page]&~ignore;
+        if (owners && scalar_observed(cpu,owners,page,address,(u32)limit))
+            return NULL;
+    }
     return cpu->mem1+address;
 }
 
 /* Resolve exact ownership before deciding whether a scalar has a guest
  * observer. A page with a resident subrange can still contain ordinary RAM. */
-DR_NATIVE_INLINE u8* dr_native_resolve_scalar(const DrNativeCpu* cpu,u32 ea,unsigned bytes) {
+DR_NATIVE_INLINE u8* dr_native_resolve_scalar(const DrNativeCpu* cpu,u32 ea,unsigned bytes,u8 ignore) {
     const u32 address=(ea&~0x40000000u)-0x80000000u;
     const u64 end=(u64)address+bytes;
     if (end>cpu->mem1_size)
@@ -63,16 +82,24 @@ DR_NATIVE_INLINE u8* dr_native_resolve_scalar(const DrNativeCpu* cpu,u32 ea,unsi
     const u8* pages=cpu->memory_pages;
     if (pages) {
         const u32 first=address>>12;
-        const u8 owners=pages[first];
-        if (owners && dr_native_page_observed(cpu,owners,first,address,(u32)end))
+        const u8 owners=pages[first]&~ignore;
+        if (owners && scalar_observed(cpu,owners,first,address,(u32)end))
             return NULL;
         if ((address&4095u)>4096u-bytes) {
-            const u8 next_owners=pages[first+1];
-            if (next_owners && dr_native_page_observed(cpu,next_owners,first+1,address,(u32)end))
+            const u8 next_owners=pages[first+1]&~ignore;
+            if (next_owners && scalar_observed(cpu,next_owners,first+1,address,(u32)end))
                 return NULL;
         }
     }
     return cpu->mem1+address;
+}
+
+/* Inspect a bounded span without publishing an access. An owner with only
+ * a write observer cannot change the bytes returned by a read. Keep every
+ * actual read observer, including exact shared and per-page ranges. */
+const u8* dr_native_mem1_read_span(const DrNativeCpu* cpu,u32 ea,unsigned bytes) {
+    if(!bytes || bytes>4096u)return NULL;
+    return dr_native_resolve_scalar(cpu,ea,bytes,DR_NATIVE_WRITE_ONLY_MASK);
 }
 
 /* Keep the unflagged path a leaf. A flagged scalar resolves byte ownership
@@ -80,7 +107,7 @@ DR_NATIVE_INLINE u8* dr_native_resolve_scalar(const DrNativeCpu* cpu,u32 ea,unsi
 #define DR_DEFINE_RAM_WIDTH(bits, bytes) \
     static DR_NATIVE_SLOW u32 dr_native_load##bits##_tagged( \
             DrNativeCpu* cpu,u32 ea,u64 work) { \
-        const u8* cell=dr_native_resolve_scalar(cpu,ea,bytes); \
+        const u8* cell=(ea&4095u)>4096u-bytes ? dr_native_resolve_scalar(cpu,ea,bytes,DR_NATIVE_WRITE_ONLY_MASK) : NULL; \
         if (cell) \
             return dr_native_read_be(cell,bytes); \
         cpu->work=work; \
@@ -88,7 +115,7 @@ DR_NATIVE_INLINE u8* dr_native_resolve_scalar(const DrNativeCpu* cpu,u32 ea,unsi
     } \
     static DR_NATIVE_SLOW void dr_native_store##bits##_tagged( \
             DrNativeCpu* cpu,u32 ea,u32 value,u64 work) { \
-        u8* cell=cpu->direct_stores ? dr_native_resolve_scalar(cpu,ea,bytes) : NULL; \
+        u8* cell=cpu->direct_stores && (ea&4095u)>4096u-bytes ? dr_native_resolve_scalar(cpu,ea,bytes,0) : NULL; \
         if (cell) { \
             dr_native_write_be(cell,bytes,value); \
             return; \
@@ -97,11 +124,11 @@ DR_NATIVE_INLINE u8* dr_native_resolve_scalar(const DrNativeCpu* cpu,u32 ea,unsi
         cpu->write(cpu,ea,bytes,value); \
     } \
     u32 dr_native_load##bits(DrNativeCpu* cpu,u32 ea,u64 work) { \
-        const u8* cell=dr_native_plain_ram(cpu,ea,bytes); \
+        const u8* cell=dr_native_plain_ram(cpu,ea,bytes,DR_NATIVE_WRITE_ONLY_MASK); \
         return cell ? dr_native_read_be(cell,bytes) : dr_native_load##bits##_tagged(cpu,ea,work); \
     } \
     void dr_native_store##bits(DrNativeCpu* cpu,u32 ea,u32 value,u64 work) { \
-        u8* cell=cpu->direct_stores ? dr_native_plain_ram(cpu,ea,bytes) : NULL; \
+        u8* cell=cpu->direct_stores ? dr_native_plain_ram(cpu,ea,bytes,0) : NULL; \
         if (cell) \
             dr_native_write_be(cell,bytes,value); \
         else \

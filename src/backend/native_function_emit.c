@@ -41,7 +41,8 @@ typedef struct {
 
 /* Publish referenced registers at caller/service boundaries, including the
  * callee bank needed by an interpreter continuation. */
-static void emit_register_copy(FILE* out, u32 mask, const char* to, const char* from) {
+static u32 emit_register_copy(FILE* out, u32 mask, const char* to, const char* from) {
+    u32 copied=0;
     unsigned first = 0;
     while (mask) {
         if (!(mask & 1u)) {
@@ -68,17 +69,31 @@ static void emit_register_copy(FILE* out, u32 mask, const char* to, const char* 
         else
             fprintf(out, "    memcpy(%s+%u, %s+%u, %uu*sizeof(%s[0]));\n",
                     destination,destination_first,source,source_first,count,destination);
+        copied|=(UINT32_MAX>>(32u-count))<<first;
         first += count;
     }
+    return copied;
 }
 
 static void emit_reload(FILE* out, const NativeRegisters* regs) {
-    emit_register_copy(out, regs->gpr, "r", "cpu->gpr");
+    /* Register collection includes every operand, even destinations and
+     * implicit uses. Loading that superset before any entry label covers
+     * all read-before-definition paths, including partial FP lane writes. */
+    const u32 loaded_gpr=emit_register_copy(out, regs->gpr, "r", "cpu->gpr");
+    u32 loaded_fpr=0;
     fputs("    cr = cpu->cr; lr = cpu->lr; ctr = cpu->ctr; xer = cpu->xer;\n"
           "    work = cpu->work;\n", out);
     if (regs->floating) {
-        emit_register_copy(out, regs->fpr, "f", "cpu->fpr");
+        loaded_fpr=emit_register_copy(out, regs->fpr, "f", "cpu->fpr");
         fputs("    fpscr = cpu->fpscr;\n", out);
+    }
+    /* Refuse incomplete emitted copies even in Release generators. A
+     * thread save hands the full integer bank to its host callback. */
+    const u32 required_gpr=regs->saving_thread ? UINT32_MAX : regs->gpr;
+    if ((required_gpr&~loaded_gpr) || (regs->fpr&~loaded_fpr)) {
+        fprintf(stderr,"Missing native entry register loads: %08X/%08X\n",
+                required_gpr&~loaded_gpr,regs->fpr&~loaded_fpr);
+        regs->fp_sites->failed=true;
     }
     fputs("    fp_ready=false;\n",out);
 }
@@ -983,11 +998,11 @@ bool dr_emit_native_function(FILE* out, const DrNativeSymbols* symbols,
         fprintf(out,"    if (cpu->resume) return;\n"
                     "    if(cpu->observe_entry)cpu->observe_entry(cpu,DR_NATIVE_GUEST_PC(0x%08Xu)|1u);\n",function->address);
     fprintf(out,"}\nstatic void dr_native_body_%08X(DrNativeCpu* cpu, u8* mem) {\n",function->address);
-    fputs("    (void)mem;\n    u32 r[32] = {0}, cr, lr, ctr, xer;\n"
+    fputs("    (void)mem;\n    u32 r[32], cr, lr, ctr, xer;\n"
           "    u64 work;\n    bool fp_ready=false; (void)fp_ready;\n"
           "    u32 fp_pc=0, fp_cycles=0, fp_site=0; (void)fp_pc; (void)fp_cycles; (void)fp_site;\n", out);
     if (regs->floating)
-        fputs("    DrNativeFloat f[32]={0};\n    u32 fpscr;\n",out);
+        fputs("    DrNativeFloat f[32];\n    u32 fpscr;\n",out);
     if(saving_thread) {
         fputs("    unsigned char saved_context;\n",out);
     }
