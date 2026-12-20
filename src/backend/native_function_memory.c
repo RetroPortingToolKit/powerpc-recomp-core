@@ -40,7 +40,7 @@ DR_NATIVE_SLOW void dr_native_write_observed(DrNativeCpu* cpu,u32 ea,unsigned by
     cpu->write(cpu,ea,bytes,value);
 }
 
-/* Keep the six exported helpers out of generated bodies. Within one page
+/* Resolve slow scalar accesses for generated code and direct callers.
  * an owner bit is a candidate, not evidence that these bytes are owned. */
 #ifndef DR_NATIVE_WRITE_ONLY_MASK
 #define DR_NATIVE_WRITE_ONLY_MASK 0u

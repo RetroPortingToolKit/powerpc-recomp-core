@@ -85,6 +85,23 @@ typedef struct {
 
 /* Native bodies keep working registers in C locals and publish complete
  * architectural state before calls, services and interpreter continuations. */
+typedef struct {
+    /* Live owner-thread bindings. Only middle stores into a private burst
+     * can skip the device. Starting a redirected burst may reserve storage. */
+    u8* data;
+    u32* size;
+    u64* bytes;
+    const bool *failed,*device_failed;
+    const bool* redirected;
+    u8* const* storage;
+    const u32* cursor;
+    u32* dirty_domains;
+    u32 domain_bit;
+    bool reserve_first;
+    void (*observe)(DrNativeCpu*,u32,unsigned,u32);
+    u64 stores,appended;
+} DrNativeGather;
+
 struct DrNativeCpu {
     u32 gpr[14], cr, lr, ctr, xer;
     DrNativeFloat fpr[14];
@@ -105,6 +122,7 @@ struct DrNativeCpu {
     u8 mem1_page_range_flag;
     u8 mem1_shared_range_flag;
     bool direct_stores;
+    DrNativeGather gather;
     void (*service)(DrNativeCpu*, u32 pc);
     void (*observe_entry)(DrNativeCpu*, u32 pc);
     /* A pending resume identifies one live continuation on the active fiber.
@@ -386,7 +404,41 @@ void dr_native_store32(DrNativeCpu*,u32 ea,u32 value,u64 work);
 u32 dr_native_read_observed(DrNativeCpu*,u32 ea,unsigned bytes,u64 work);
 void dr_native_write_observed(DrNativeCpu*,u32 ea,unsigned bytes,u32 value,u64 work);
 
+/* Keep the common MEM1 hit in the generated body. A flagged page is a
+ * candidate only. The width-specific helper still resolves exact owner
+ * ranges, page crossings, journals and reservations before publishing work. */
+DR_NATIVE_INLINE u8* dr_native_scalar_cell(const DrNativeCpu* cpu,u32 ea,unsigned bytes) {
+    const u32 at=(ea&~0x40000000u)-0x80000000u;
+    if((u64)at+bytes>cpu->mem1_size || (at&4095u)>4096u-bytes)
+        return NULL;
+    if(cpu->memory_pages && cpu->memory_pages[at>>12])
+        return NULL;
+    return cpu->mem1+at;
+}
+
+static inline void dr_native_gather_store(DrNativeCpu* cpu,u32 ea,unsigned bytes,u32 value,u64 work) {
+    DrNativeGather* pipe=&cpu->gather;
+    const u32 used=*pipe->size;
+    if((used || !pipe->reserve_first) && used+bytes<32u &&
+       !(bytes==4 && value==0x45000002u) && !*pipe->failed && !*pipe->device_failed) {
+        u8* data=*pipe->redirected ? *pipe->storage+*pipe->cursor : pipe->data;
+        dr_native_write_be(data+used,bytes,value);
+        *pipe->size=used+bytes;
+        *pipe->bytes+=bytes;
+        if(pipe->dirty_domains)*pipe->dirty_domains|=pipe->domain_bit;
+        ++pipe->stores;
+        pipe->appended+=bytes;
+        return;
+    }
+    cpu->work=work;
+    pipe->observe(cpu,ea,bytes,value);
+}
+
 DR_NATIVE_INLINE u32 dr_native_checked_read(DrNativeCpu* cpu,u32 ea,unsigned bytes,u64 work) {
+    if(bytes==1 || bytes==2 || bytes==4) {
+        const u8* cell=dr_native_scalar_cell(cpu,ea,bytes);
+        if(cell)return dr_native_read_be(cell,bytes);
+    }
     switch (bytes) {
     case 1: return dr_native_load8(cpu,ea,work);
     case 2: return dr_native_load16(cpu,ea,work);
@@ -396,6 +448,19 @@ DR_NATIVE_INLINE u32 dr_native_checked_read(DrNativeCpu* cpu,u32 ea,unsigned byt
 }
 
 DR_NATIVE_INLINE void dr_native_checked_write(DrNativeCpu* cpu,u32 ea,unsigned bytes,u32 value,u64 work) {
+    if(bytes==1 || bytes==2 || bytes==4) {
+        if(cpu->direct_stores) {
+            u8* cell=dr_native_scalar_cell(cpu,ea,bytes);
+            if(cell) {
+                dr_native_write_be(cell,bytes,value);
+                return;
+            }
+        }
+        if((ea-0xcc008000u<32u || ea-0x0c008000u<32u) && cpu->gather.observe) {
+            dr_native_gather_store(cpu,ea,bytes,value,work);
+            return;
+        }
+    }
     switch (bytes) {
     case 1: dr_native_store8(cpu,ea,value,work); return;
     case 2: dr_native_store16(cpu,ea,value,work); return;

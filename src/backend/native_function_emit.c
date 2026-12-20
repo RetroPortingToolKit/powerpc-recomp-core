@@ -961,6 +961,29 @@ bool dr_emit_native_function(FILE* out, const DrNativeSymbols* symbols,
             points[point_count++] = in->address + 4u;
         }
     }
+    /* Back edges publish architectural state before calling the service
+     * routine. A returning interrupt can resume at that same block, even
+     * after an intervening thread switch unwinds the native frame. Merge
+     * with call returns in PC order for the continuation binary search. */
+    if (continuable && !relocation_count && !(emission->thread_save_site>=function->address &&
+        emission->thread_save_site-function->address<function->size)) {
+        enum { RESUMABLE = 4 };
+        for(size_t i=0;i<point_count;++i)
+            leaders[(points[i]-function->address)/4u]|=RESUMABLE;
+        for(u32 i=0;i<count;++i) {
+            const DrNativeTransfer edge=dr_native_transfer(symbols,function,instructions+i);
+            if(edge.kind==DR_NATIVE_BRANCH_LOCAL && edge.local_back_edge)
+                leaders[(edge.target-function->address)/4u]|=RESUMABLE;
+        }
+        for(size_t i=0;i<target_count;++i)
+            leaders[(local_targets[i]-function->address)/4u]|=RESUMABLE;
+        point_count=0;
+        for(u32 i=1;i<count;++i) {
+            if((leaders[i] & (BRANCH_TARGET|RESUMABLE))==(BRANCH_TARGET|RESUMABLE))
+                points[point_count++]=function->address+i*4u;
+            leaders[i]&=(u8)~RESUMABLE;
+        }
+    }
     const bool saving_thread=emission->thread_save_site>=function->address &&
         emission->thread_save_site-function->address<function->size;
     if (saving_thread) {

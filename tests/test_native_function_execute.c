@@ -377,23 +377,27 @@ static bool native_published_target(void) {
     return true;
 }
 
-/* A call return is a continuation entry: the loop resumes natively with the
- * state an interpreter left there, and finishes like an ordinary call. */
+/* Resume both at a back edge before the call and at its return. */
 static bool native_continuation(void) {
     const DrNativeContinuations* loop=&dr_native_continuations_80003100;
-    if(!loop->run || loop->count!=1u || loop->points[0]!=0x8000310Cu ||
+    if(!loop->run || loop->count!=2u || loop->points[1]!=0x8000310Cu ||
        dr_native_continuations_80003200.count || dr_native_continuations_80003200.run)
         return false;
     for(unsigned lean=0;lean<2;++lean) {
         const DrNativeContinuations* set=lean ? &dr_native_continuations_80005100 : loop;
-        if(!set->run || set->count!=1u || set->points[0]!=(lean ? 0x8000510Cu : 0x8000310Cu))return false;
-        u8 ram[64]={0};
-        DrNativeCpu cpu={.deadline=UINT64_MAX};
-        cpu.gpr[3]=10u;cpu.gpr[4]=2u;
-        cpu.continue_pc=set->points[0];
-        set->run(&cpu,ram);
-        if(cpu.continue_pc || cpu.gpr[3]!=15u || cpu.gpr[4]!=0u || dr_native_read_be(ram+24,4)!=15u ||
-           cpu.frame || cpu.instructions!=(lean ? 2u : 11u))return false;
+        const u32 base=lean ? 0x80005100u : 0x80003100u;
+        if(!set->run || set->count!=2u || set->points[0]!=base+8u || set->points[1]!=base+12u)return false;
+        for(unsigned i=0;i<2;++i) {
+            u8 ram[64]={0};
+            DrNativeCpu cpu={.deadline=UINT64_MAX};
+            cpu.gpr[3]=10u;cpu.gpr[4]=2u;
+            cpu.continue_pc=set->points[i];
+            set->run(&cpu,ram);
+            const u32 expected=i ? 15u : 20u;
+            if(cpu.continue_pc || cpu.gpr[3]!=expected || cpu.gpr[4]!=0u ||
+               dr_native_read_be(ram+24,4)!=expected || cpu.frame ||
+               cpu.instructions!=(lean ? (i ? 2u : 4u) : (i ? 11u : 14u)))return false;
+        }
     }
     return true;
 }

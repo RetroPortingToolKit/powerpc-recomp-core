@@ -250,10 +250,14 @@ static u32 next_boundary(const Image* image, u32 address, u8 mask) {
 
 /* --- switch tables ---------------------------------------------------- */
 
-static bool constant_before(const Image* image, u32 first, u32 at, u8 reg, u32* value, int depth) {
+static bool constant_before(const Image* image, u32 first, u32 at, u8 reg, u32* value, int depth, bool extended) {
     if (depth > 4)
         return false;
-    for (u32 a = at; a > first && at - a < TABLE_SEARCH_WORDS * 4u;) {
+    /* Optimized switches hoist a table base into a nonvolatile GPR in
+     * the prologue. Keep the index and bounds search close to the load.
+     * Only use the extended window for a bounded, validated table. */
+    const u32 distance=reg>=14 && extended ? 256u : TABLE_SEARCH_WORDS;
+    for (u32 a = at; a > first && at - a < distance * 4u;) {
         a -= 4u;
         u32 raw;
         if (!read_word(image, a, &raw))
@@ -261,19 +265,19 @@ static bool constant_before(const Image* image, u32 first, u32 at, u8 reg, u32* 
         const PPCInst in = ppc_decode(raw, a);
         u32 base = 0;
         if (in.op == PPC_OP_ADDI && in.rD == reg) {
-            if (in.rA && !constant_before(image, first, a, in.rA, &base, depth + 1))
+            if (in.rA && !constant_before(image, first, a, in.rA, &base, depth + 1, false))
                 return false;
             *value = base + (u32)(s32)in.simm;
             return true;
         }
         if (in.op == PPC_OP_ADDIS && in.rD == reg) {
-            if (in.rA && !constant_before(image, first, a, in.rA, &base, depth + 1))
+            if (in.rA && !constant_before(image, first, a, in.rA, &base, depth + 1, false))
                 return false;
             *value = base + ((u32)(u16)in.simm << 16);
             return true;
         }
         if (in.op == PPC_OP_ORI && in.rA == reg) {
-            if (!constant_before(image, first, a, in.rS, &base, depth + 1))
+            if (!constant_before(image, first, a, in.rS, &base, depth + 1, false))
                 return false;
             *value = base | in.uimm;
             return true;
@@ -324,10 +328,18 @@ static bool recover_table(Image* image, u32 first, u32 limit, u32 bctr, bool pro
         return false;
     u32 table = 0;
     u8 index = 0;
-    if (constant_before(image, first, at_load, load.rA, &table, 0))
+    bool hoisted=false;
+    if (constant_before(image, first, at_load, load.rA, &table, 0, false))
         index = load.rB;
-    else if (constant_before(image, first, at_load, load.rB, &table, 0))
+    else if (constant_before(image, first, at_load, load.rB, &table, 0, false))
         index = load.rA;
+    else if (load.rA>=14 && constant_before(image, first, at_load, load.rA, &table, 0, true)) {
+        index=load.rB;
+        hoisted=true;
+    } else if (load.rB>=14 && constant_before(image, first, at_load, load.rB, &table, 0, true)) {
+        index=load.rA;
+        hoisted=true;
+    }
     else
         return false;
     if (table & 3u || !(find_range(image->data, image->data_count, table) ||
@@ -344,7 +356,7 @@ static bool recover_table(Image* image, u32 first, u32 limit, u32 bctr, bool pro
 
     /* Without a known caller, require a bounded switch and forward cases.
      * An open-ended list of code pointers could be a vtable. */
-    if (probe && (!count || in_table(image, table)))
+    if ((hoisted && !count) || (probe && (!count || in_table(image, table))))
         return false;
     const u32 bound = count ? count : MAX_TABLE_ENTRIES;
     u32 valid = 0;
