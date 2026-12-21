@@ -163,7 +163,11 @@ bool dr_native_symbols_read(FILE* input, const DrNativeSection* sections,
             goto fail;
         }
         if (symbol->kind == DR_NATIVE_FUNCTION) {
-            if (symbol->address < function_end) {
+            /* A DOL assembly entry can name a suffix of an existing body.
+             * Keep the same end so containing-function lookup remains valid
+             * past every inner entry. REL extents still have unique owners. */
+            if (symbol->address < function_end &&
+                (sections || symbol->address + symbol->size != function_end)) {
                 fprintf(stderr, "overlapping native functions at %08X\n", symbol->address);
                 goto fail;
             }

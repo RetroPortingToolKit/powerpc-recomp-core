@@ -27,7 +27,7 @@ typedef struct {
 
 typedef struct {
     u32 gpr, fpr;
-    bool floating, saving_thread;
+    bool floating, saving_thread, reads_fprf;
     /* Lean bodies keep no per-instruction state and no frame of C locals.
      * They publish complete state before every host operation that can
      * leave native execution instead. */
@@ -833,6 +833,9 @@ static void include_instruction_registers(NativeRegisters* regs, const PPCInst* 
      * unused operand fields is conservative. Memory addresses are GPRs. */
     if (native_fp_op(in->op)) {
         regs->floating = true;
+        if (in->op == PPC_OP_MFFS ||
+            (in->op == PPC_OP_MCRFS && (in->crfS == 3 || in->crfS == 4)))
+            regs->reads_fprf = true;
         if (fp_memory[in->op]) {
             if (in->rA || (fp_memory[in->op] & MEM_UPDATE))
                 regs->gpr |= native_register(in->rA);
@@ -1027,6 +1030,8 @@ bool dr_emit_native_function(FILE* out, const DrNativeSymbols* symbols,
         free(leaders);
         return false;
     }
+    if (regs->reads_fprf)
+        fputs("#include \"backend/native_fprf.h\"\n",out);
     fprintf(out,"static void dr_native_body_%08X(DrNativeCpu*,u8*);\n"
                 "void dr_native_%08X(DrNativeCpu* cpu,u8* mem) {\n",function->address,function->address);
     if(!registers.lean)

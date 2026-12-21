@@ -164,6 +164,8 @@ static bool emit_float(FILE* out,const PPCInst* in,bool checked,const char* imme
         const unsigned lane=in->op==PPC_OP_PS_CMPU1 || in->op==PPC_OP_PS_CMPO1;
         fprintf(out,"    cr = dr_native_fp_cr(cr,%u,f[%u].lane[%u],f[%u].lane[%u]);\n",
                 in->crfD,in->rA,lane,in->rB,lane);
+        if (regs->reads_fprf)
+            fprintf(out,"    fpscr = (fpscr & ~0xf000u) | (((cr >> %u) & 15u) << 12);\n",dst_shift);
         break;
     }
     case PPC_OP_MFFS:
@@ -193,6 +195,14 @@ static bool emit_float(FILE* out,const PPCInst* in,bool checked,const char* imme
     default:
         if (!emit_float_math(out,in))
             return false;
+        /* Keep classification local to bodies that observe FPSCR. Loads,
+         * moves, merges, sign operations and select leave FPRF untouched. */
+        if (regs->reads_fprf &&
+            ((in->op >= PPC_OP_FADDS && in->op <= PPC_OP_FNMSUB) || in->op == PPC_OP_FRSP ||
+             (in->op >= PPC_OP_PS_ADD && in->op <= PPC_OP_PS_NMSUB) ||
+             (in->op >= PPC_OP_PS_SUM0 && in->op <= PPC_OP_PS_MADDS1)))
+            fprintf(out,"    fpscr = dr_native_fprf(fpscr,f[%u].lane[%u],%u);\n",
+                    in->rD,in->op==PPC_OP_PS_SUM1,fp_single(in->op)||in->op>=PPC_OP_PS_ADD);
         break;
     }
     if (in->rc)
