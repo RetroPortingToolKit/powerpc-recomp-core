@@ -59,7 +59,8 @@ static inline int dr_native_quant_scale(u32 half) {
 
 static inline f64 dr_native_quant_read_value(DrNativeCpu* cpu, const u8* mem, u32 ea,
                                              unsigned bytes, u32 gqr, bool checked, u64 work) {
-    const u32 raw=dr_native_memory_read(cpu,mem,ea,bytes,checked,work);
+    const u32 raw=checked ? dr_native_checked_read_kind(cpu,ea,bytes,work,true)
+                          : dr_native_read_be(mem+ea,bytes);
     const unsigned kind=gqr&7u;
     if (!kind)
         return dr_native_float32(raw);
@@ -97,9 +98,11 @@ static inline u32 dr_native_quant_encode(f64 value, unsigned bytes, u32 half) {
 static inline void dr_native_quant_store(DrNativeCpu* cpu, u8* mem, u32 pc, u32 ea,
                                          u32 gqr, bool one, bool checked, u64 work, DrNativeFloat source) {
     const unsigned bytes=dr_native_quant_bytes(cpu,pc,gqr,ea);
-    dr_native_memory_write(cpu,mem,ea,bytes,dr_native_quant_encode(source.lane[0],bytes,gqr),checked,work);
-    if (!one)
-        dr_native_memory_write(cpu,mem,ea+bytes,bytes,dr_native_quant_encode(source.lane[1],bytes,gqr),checked,work);
+    for(unsigned i=0;i<(one?1u:2u);++i) {
+        const u32 value=dr_native_quant_encode(source.lane[i],bytes,gqr);
+        if(checked)dr_native_checked_write_kind(cpu,ea+i*bytes,bytes,value,work,true);
+        else dr_native_write_be(mem+ea+i*bytes,bytes,value);
+    }
 }
 
 static inline u32 dr_native_fp_cr(u32 cr, unsigned field, f64 a, f64 b) {

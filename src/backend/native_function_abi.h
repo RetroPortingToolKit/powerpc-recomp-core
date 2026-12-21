@@ -19,7 +19,7 @@
 #define DR_NATIVE_UNLIKELY(x) (x)
 #endif
 
-#define DR_NATIVE_FUNCTION_ABI_VERSION 8u
+#define DR_NATIVE_FUNCTION_ABI_VERSION 9u
 
 typedef struct DrNativeCpu DrNativeCpu;
 typedef void (*DrNativeFunction)(DrNativeCpu*, u8* mem);
@@ -168,6 +168,13 @@ struct DrNativeCpu {
      * check only the pages whose live code differs from its catalog body. */
     const u32* enter_pages;
     u32 enter_base, enter_page_count;
+    /* ABI 9. Optional owner-thread storage at the locked cache EA.
+     * Hosts may bind it only while DMA is synchronous. Nonzero page
+     * owners route observed or externally ordered accesses to the host. */
+    u8* locked_cache;
+    u32 locked_cache_size;
+    const u8* locked_cache_pages;
+    u64* quant_device;
 };
 
 static inline bool dr_native_enter_selected(const DrNativeCpu* cpu,u32 pc) {
@@ -404,13 +411,23 @@ void dr_native_store32(DrNativeCpu*,u32 ea,u32 value,u64 work);
 u32 dr_native_read_observed(DrNativeCpu*,u32 ea,unsigned bytes,u64 work);
 void dr_native_write_observed(DrNativeCpu*,u32 ea,unsigned bytes,u32 value,u64 work);
 
+DR_NATIVE_INLINE u8* dr_native_locked_cell(const DrNativeCpu* cpu,u32 ea,unsigned bytes) {
+    const u32 offset=ea-0xe0000000u;
+    if((u64)offset+bytes>cpu->locked_cache_size || (offset&4095u)>4096u-bytes)
+        return NULL;
+    if(cpu->locked_cache_pages && cpu->locked_cache_pages[offset>>12])
+        return NULL;
+    return cpu->locked_cache+offset;
+}
+
 /* Keep the common MEM1 hit in the generated body. A flagged page is a
  * candidate only. The width-specific helper still resolves exact owner
  * ranges, page crossings, journals and reservations before publishing work. */
 DR_NATIVE_INLINE u8* dr_native_scalar_cell(const DrNativeCpu* cpu,u32 ea,unsigned bytes) {
     const u32 at=(ea&~0x40000000u)-0x80000000u;
-    if((u64)at+bytes>cpu->mem1_size || (at&4095u)>4096u-bytes)
-        return NULL;
+    if((u64)at+bytes>cpu->mem1_size)
+        return dr_native_locked_cell(cpu,ea,bytes);
+    if((at&4095u)>4096u-bytes)return NULL;
     if(cpu->memory_pages && cpu->memory_pages[at>>12])
         return NULL;
     return cpu->mem1+at;
@@ -434,11 +451,13 @@ static inline void dr_native_gather_store(DrNativeCpu* cpu,u32 ea,unsigned bytes
     pipe->observe(cpu,ea,bytes,value);
 }
 
-DR_NATIVE_INLINE u32 dr_native_checked_read(DrNativeCpu* cpu,u32 ea,unsigned bytes,u64 work) {
+DR_NATIVE_INLINE u32 dr_native_checked_read_kind(DrNativeCpu* cpu,u32 ea,unsigned bytes,u64 work,bool quant) {
     if(bytes==1 || bytes==2 || bytes==4) {
         const u8* cell=dr_native_scalar_cell(cpu,ea,bytes);
         if(cell)return dr_native_read_be(cell,bytes);
     }
+    if(quant && cpu->quant_device && (ea&~0x40000000u)-0x80000000u>=cpu->mem1_size)
+        ++*cpu->quant_device;
     switch (bytes) {
     case 1: return dr_native_load8(cpu,ea,work);
     case 2: return dr_native_load16(cpu,ea,work);
@@ -447,7 +466,7 @@ DR_NATIVE_INLINE u32 dr_native_checked_read(DrNativeCpu* cpu,u32 ea,unsigned byt
     }
 }
 
-DR_NATIVE_INLINE void dr_native_checked_write(DrNativeCpu* cpu,u32 ea,unsigned bytes,u32 value,u64 work) {
+DR_NATIVE_INLINE void dr_native_checked_write_kind(DrNativeCpu* cpu,u32 ea,unsigned bytes,u32 value,u64 work,bool quant) {
     if(bytes==1 || bytes==2 || bytes==4) {
         if(cpu->direct_stores) {
             u8* cell=dr_native_scalar_cell(cpu,ea,bytes);
@@ -461,12 +480,21 @@ DR_NATIVE_INLINE void dr_native_checked_write(DrNativeCpu* cpu,u32 ea,unsigned b
             return;
         }
     }
+    if(quant && cpu->quant_device && (ea&~0x40000000u)-0x80000000u>=cpu->mem1_size)
+        ++*cpu->quant_device;
     switch (bytes) {
     case 1: dr_native_store8(cpu,ea,value,work); return;
     case 2: dr_native_store16(cpu,ea,value,work); return;
     case 4: dr_native_store32(cpu,ea,value,work); return;
     default: dr_native_write_observed(cpu,ea,bytes,value,work); return;
     }
+}
+
+DR_NATIVE_INLINE u32 dr_native_checked_read(DrNativeCpu* cpu,u32 ea,unsigned bytes,u64 work) {
+    return dr_native_checked_read_kind(cpu,ea,bytes,work,false);
+}
+DR_NATIVE_INLINE void dr_native_checked_write(DrNativeCpu* cpu,u32 ea,unsigned bytes,u32 value,u64 work) {
+    dr_native_checked_write_kind(cpu,ea,bytes,value,work,false);
 }
 
 DR_NATIVE_INLINE u32 dr_native_memory_read(DrNativeCpu* cpu,const u8* raw,u32 ea,
