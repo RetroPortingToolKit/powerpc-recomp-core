@@ -60,8 +60,8 @@ static inline bool scalar_observed(const DrNativeCpu* cpu,u8 owners,u32 page,u32
 static inline u8* dr_native_plain_ram(const DrNativeCpu* cpu,u32 ea,unsigned bytes,u8 ignore) {
     const u32 address=(ea&~0x40000000u)-0x80000000u;
     const u64 limit=(u64)address+bytes;
-    if (limit>cpu->mem1_size || (address&4095u)>4096u-bytes)
-        return NULL;
+    if (limit>cpu->mem1_size)return dr_native_locked_cell(cpu,ea,bytes);
+    if ((address&4095u)>4096u-bytes)return NULL;
     const u8* pages=cpu->memory_pages;
     if (pages) {
         const u32 page=address>>12;
