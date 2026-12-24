@@ -10,4 +10,8 @@
  * do not "improve" individual values from a hardware datasheet. */
 u32 dr_ppc_num_cycles(PPCOpcode op);
 
+/* Generator-wide: every instruction costs one, so that generated code counts
+ * executed instructions instead of Gekko cycles. Off by default. */
+void dr_ppc_set_unit_cycles(bool enabled);
+
 #endif /* DOLRECOMP_PPC_CYCLES_H */

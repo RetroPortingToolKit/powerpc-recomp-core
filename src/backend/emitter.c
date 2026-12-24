@@ -11,6 +11,11 @@ typedef struct { u32 address; unsigned kind; } EmitRelocation;
 static EmitRelocation* s_relocations;
 static size_t s_relocation_count;
 static int s_relocatable;
+/* Set by emit_header_for_cpu, before any function of that output: every guest
+ * address belongs to the consumer's bus and ctx->ram maps nothing. */
+static bool s_consumer_bus;
+static bool s_forward_yield;
+void emit_set_forward_branch_yield(int enabled) { s_forward_yield = enabled != 0; }
 static _Thread_local int s_live_immediate;
 
 /* Immutable after CLI setup; chunk workers only read this table. */
@@ -670,6 +675,12 @@ static void emit_direct_branch(FILE* out, const PPCInst* inst, bool local_target
         fprintf(out, "            DR_RET();\n");
     } else if (local_target) {
         fprintf(out, "            dr_cycles += %uu;\n", cycle_charge);
+        if (s_forward_yield) {
+            fprintf(out, "            if (dr_cycles >= dr_deadline) {\n");
+            fprintf(out, "                ctx->pc = %s;\n", emit_branch_literal(inst));
+            fprintf(out, "                DR_RET();\n");
+            fprintf(out, "            }\n");
+        }
         fprintf(out, "            goto label_%08X;\n", inst->branch_target);
     } else {
         fprintf(out, "            dr_cycles += %uu;\n", cycle_charge);
@@ -1244,7 +1255,8 @@ void emit_header_for_cpu(FILE* out, DolRecompCPU cpu) {
      * helpers above are retained for Gekko/Broadway output, but must never
      * bypass the consumer bus for Wii U addresses (including low memory and
      * addresses that happen to resemble GameCube aliases). */
-    if (cpu == DOLRECOMP_CPU_ESPRESSO) {
+    s_consumer_bus = cpu == DOLRECOMP_CPU_ESPRESSO;
+    if (s_consumer_bus) {
         for (unsigned bits = 8; bits <= 64; bits *= 2) {
             fprintf(out, "#define dolrecomp_mem_read%u_fast(ctx, ram, ea, cia, cycles) (DR_PUBLISH_CYCLES(cycles), mem_read%u((ctx), (ea), (cia)))\n", bits, bits);
             fprintf(out, "#define dolrecomp_mem_write%u_fast(ctx, ram, ea, value, cia, cycles) (DR_PUBLISH_CYCLES(cycles), mem_write%u((ctx), (ea), (value), (cia)))\n", bits, bits);
@@ -3299,8 +3311,9 @@ void emit_function(FILE* out, const PPCInst* insts, u32 count, u32 func_addr) {
         /* The fast path is emitted only at the load label.  Interior switch
          * entries still land on their ordinary cmplwi/bc labels below, and
          * uniform mode (deadline==0) cannot enter it, preserving the pinned
-         * uniform control-flow shape exactly. */
-        if (!s_relocatable && is_lwz_compare_beq_poll(insts, count, i)) {
+         * uniform control-flow shape exactly. The path reads GameCube/Wii main
+         * RAM directly, so it does not exist for a consumer with its own bus. */
+        if (!s_relocatable && !s_consumer_bus && is_lwz_compare_beq_poll(insts, count, i)) {
             if(insts[i+1u].op==PPC_OP_CMPI)
                 fprintf(out,"#if defined(DOLRECOMP_IDLE_SKIP) && DOLRECOMP_IDLE_SKIP\n");
             emit_lwz_compare_beq_poll(out, &insts[i], &insts[i + 1u],

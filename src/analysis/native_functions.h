@@ -10,6 +10,7 @@ typedef enum {
     DR_NATIVE_FUNCTION,
     DR_NATIVE_JUMP_TABLE,
     DR_NATIVE_POTENTIAL_JUMP_TABLE,
+    DR_NATIVE_BRANCH_TABLE, /* branches behind a bctr, inside a function */
     DR_NATIVE_SAVE_GPR,
     DR_NATIVE_RESTORE_GPR,
     DR_NATIVE_SAVE_FPR,

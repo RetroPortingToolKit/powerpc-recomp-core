@@ -271,7 +271,7 @@ static int execute_integer(CPUState* cpu, const PPCInst* in) {
         a = cpu->gpr[in->rA]; b = cpu->gpr[in->rB];
         wide = (u64)a + b + carry; r = (u32)wide;
         set_ca(cpu, (u32)(wide >> 32)); cpu->gpr[in->rD] = r;
-        overflow = ppc_add_overflowed(a, b + carry, r); break;
+        overflow = ppc_add_overflowed(a, b, r); break;
     }
     case PPC_OP_ADDME: case PPC_OP_ADDMEO: {
         u32 carry = (cpu->xer & XER_CA) != 0;
@@ -294,7 +294,7 @@ static int execute_integer(CPUState* cpu, const PPCInst* in) {
         u32 carry = (cpu->xer & XER_CA) != 0;
         a = cpu->gpr[in->rA]; b = cpu->gpr[in->rB];
         r = add_ca(cpu, ~a, b, carry); cpu->gpr[in->rD] = r;
-        overflow = ppc_add_overflowed(~a, b + carry, r); break;
+        overflow = ppc_add_overflowed(~a, b, r); break;
     }
     case PPC_OP_SUBFME: case PPC_OP_SUBFMEO: {
         u32 carry = (cpu->xer & XER_CA) != 0;
@@ -322,7 +322,9 @@ static int execute_integer(CPUState* cpu, const PPCInst* in) {
     case PPC_OP_DIVW: case PPC_OP_DIVWO:
         a = cpu->gpr[in->rA]; b = cpu->gpr[in->rB];
         overflow = b == 0 || (a == 0x80000000u && b == 0xFFFFFFFFu);
-        cpu->gpr[in->rD] = overflow ? 0u : (u32)((s32)a / (s32)b); break;
+        /* Undefined in the manuals. The value is what hardware leaves, per
+         * Dolphin 2ca1ac337040, and what both emitters produce. */
+        cpu->gpr[in->rD] = overflow ? ((a >> 31) ? 0xFFFFFFFFu : 0u) : (u32)((s32)a / (s32)b); break;
     case PPC_OP_DIVWU: case PPC_OP_DIVWUO:
         a = cpu->gpr[in->rA]; b = cpu->gpr[in->rB]; overflow = b == 0;
         cpu->gpr[in->rD] = b ? a / b : 0u; break;
@@ -360,7 +362,8 @@ static int execute_integer(CPUState* cpu, const PPCInst* in) {
             set_ca(cpu, value < 0);
         } else {
             cpu->gpr[in->rA] = (u32)(value >> b);
-            u32 lost = b ? cpu->gpr[in->rS] & ((1u << b) - 1u) : 0u;
+            /* rA may be rS. */
+            u32 lost = b ? (u32)value & ((1u << b) - 1u) : 0u;
             set_ca(cpu, value < 0 && lost != 0);
         }
         break;

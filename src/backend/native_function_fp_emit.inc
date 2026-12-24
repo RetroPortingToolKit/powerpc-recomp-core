@@ -30,22 +30,23 @@ static const u16 fp_memory[PPC_OP_COUNT]={
     [PPC_OP_PSQ_STUX]=FP_QUANT|MEM_STORE|MEM_INDEXED|MEM_UPDATE,
 };
 
-static void emit_fp_memory(FILE* out,const PPCInst* in,bool checked,unsigned flags,const char* immediate,const NativeRegisters* regs) {
+static void emit_fp_memory(FILE* out,const PPCInst* in,NativeAccess checked,unsigned flags,const char* immediate,const NativeRegisters* regs) {
     const bool store=(flags&MEM_STORE)!=0;
     emit_address(out,in,flags,immediate);
     if (flags&FP_QUANT) {
+        const char* gqr=regs->flat ? "cpu->state.gqr" : "cpu->gqr";
         /* Reject before any read/write: the shared interpreter owns the
          * guest program/alignment exception, with the complete live bank. */
-        fprintf(out,"    const u32 quant_type=(cpu->gqr[%u] >> %uu) & 7u;\n",in->i,store?0u:16u);
+        fprintf(out,"    const u32 quant_type=(%s[%u] >> %uu) & 7u;\n",gqr,in->i,store?0u:16u);
         fputs("    if ((quant_type>0u && quant_type<4u) || (!quant_type && (ea&3u))) {\n",out);
         emit_fault(out,in,regs);
         fputs("    }\n",out);
         if (store)
-            fprintf(out,"    dr_native_quant_store(cpu,mem,DR_NATIVE_GUEST_PC(0x%08Xu),ea,cpu->gqr[%u],%u,%s,f[%u]);\n",
-                    in->address,in->i,in->w,timing_arguments(checked),in->rS);
+            fprintf(out,"    dr_native_quant_store(cpu,mem,DR_NATIVE_GUEST_PC(0x%08Xu),ea,%s[%u],%u,%s,f[%u]);\n",
+                    in->address,gqr,in->i,in->w,timing_arguments(checked),in->rS);
         else
-            fprintf(out,"    f[%u] = dr_native_quant_load(cpu,mem,DR_NATIVE_GUEST_PC(0x%08Xu),ea,cpu->gqr[%u],%u,%s);\n",
-                    in->rD,in->address,in->i,in->w,timing_arguments(checked));
+            fprintf(out,"    f[%u] = dr_native_quant_load(cpu,mem,DR_NATIVE_GUEST_PC(0x%08Xu),ea,%s[%u],%u,%s);\n",
+                    in->rD,in->address,gqr,in->i,in->w,timing_arguments(checked));
     } else if (flags&FP_DOUBLE) {
         if (store)
             fprintf(out,"    dr_native_store_double(cpu,mem,ea,f[%u].lane[0],%s);\n",in->rS,timing_arguments(checked));
@@ -148,7 +149,7 @@ static bool emit_float_math(FILE* out,const PPCInst* in) {
     return true;
 }
 
-static bool emit_float(FILE* out,const PPCInst* in,bool checked,const char* immediate,const NativeRegisters* regs) {
+static bool emit_float(FILE* out,const PPCInst* in,NativeAccess checked,const char* immediate,const NativeRegisters* regs) {
     const unsigned memory=fp_memory[in->op];
     if (memory) {
         emit_fp_memory(out,in,checked,memory,immediate,regs);
@@ -191,7 +192,7 @@ static bool emit_float(FILE* out,const PPCInst* in,bool checked,const char* imme
         break;
     }
     default:
-        if (!emit_float_math(out,in))
+        if (!(regs->flat && emit_flat_float_math(out,in)) && !emit_float_math(out,in))
             return false;
         break;
     }

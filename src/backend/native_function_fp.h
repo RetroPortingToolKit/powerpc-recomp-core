@@ -2,7 +2,9 @@
 #ifndef DOLRECOMP_NATIVE_FUNCTION_FP_H
 #define DOLRECOMP_NATIVE_FUNCTION_FP_H
 
+#ifndef DR_NATIVE_FLAT_ABI_VERSION
 #include "backend/native_function_abi.h"
+#endif
 #include <math.h>
 #include <string.h>
 

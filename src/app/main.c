@@ -26,6 +26,8 @@ int main(int argc, char** argv) {
         return dr_native_function_main(argc, argv);
     if (argc > 1 && strcmp(argv[1], "function-native-rel") == 0)
         return dr_native_function_rel_main(argc,argv);
+    if (argc > 1 && strcmp(argv[1], "function-native-rpx") == 0)
+        return dr_native_function_rpx_main(argc, argv);
 
     CliOptions opts;
     if (!parse_cli(argc, argv, &opts))

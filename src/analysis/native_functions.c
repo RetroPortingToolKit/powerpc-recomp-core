@@ -240,7 +240,8 @@ DrNativeTransfer dr_native_transfer(const DrNativeSymbols* symbols,
         edge.kind = in->lk ? DR_NATIVE_CALL_INTERIOR : DR_NATIVE_BRANCH_LOCAL;
         edge.local_back_edge = !in->lk && target <= in->address;
     } else if (!edge.symbol || edge.symbol->kind == DR_NATIVE_JUMP_TABLE ||
-               edge.symbol->kind == DR_NATIVE_POTENTIAL_JUMP_TABLE) {
+               edge.symbol->kind == DR_NATIVE_POTENTIAL_JUMP_TABLE ||
+               edge.symbol->kind == DR_NATIVE_BRANCH_TABLE) {
         edge.kind = DR_NATIVE_UNBOUND;
     } else if (edge.symbol->kind == DR_NATIVE_FUNCTION) {
         edge.kind = in->lk ? DR_NATIVE_CALL_FUNCTION : DR_NATIVE_BRANCH_FUNCTION;

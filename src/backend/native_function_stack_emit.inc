@@ -48,7 +48,7 @@ static bool stack_span_access(const PPCInst* in,NativeStackSpan* access,bool* ch
 }
 
 static void emit_stack_instructions(FILE* out,const PPCInst* instructions,u32 start,u32 after,
-                                    bool checked,const NativeRegisters* regs) {
+                                    NativeAccess checked,const NativeRegisters* regs) {
     u32 remaining=regs->remaining_cycles;
     for(u32 i=start;i<after;++i) {
         if(!regs->lean) {

@@ -40,6 +40,23 @@
 
 #define PPC_GEKKO_PVR 0x00083214u
 #define PPC_BROADWAY_PVR 0x00087200u
+/* Espresso is recognised by the processor half; the low half is a revision. */
+#define PPC_ESPRESSO_PVR 0x70010201u
+#define PPC_PVR_IS_ESPRESSO(pvr) (((pvr) >> 16) == 0x7001u)
+
+/* Espresso registers. The user-mode names are the supervisor numbers less 16
+ * and reach the same registers. UPIR is the number of the executing core; the
+ * host stores it in spr[]. */
+enum {
+    PPC_SPR_UGQR0 = 896,
+    PPC_SPR_UHID2 = 904,
+    PPC_SPR_UWPAR = 905,
+    PPC_SPR_GQR0 = 912,
+    PPC_SPR_HID2 = 920,
+    PPC_SPR_WPAR = 921,
+    PPC_SPR_UPIR = 1007,
+    PPC_SPR_HID4 = 1011,
+};
 
 typedef struct CPUState CPUState;
 typedef u64 (*PPCExternalRead)(CPUState* cpu, u32 ea, u8 size);

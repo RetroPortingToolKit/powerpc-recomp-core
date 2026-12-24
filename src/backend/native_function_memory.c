@@ -58,7 +58,7 @@ static inline bool scalar_observed(const DrNativeCpu* cpu,u8 owners,u32 page,u32
 /* Optional host observers that never own readable bytes. Never ignore them
  * in a store, a read/write pointer, or a generated stack span. */
 static inline u8* dr_native_plain_ram(const DrNativeCpu* cpu,u32 ea,unsigned bytes,u8 ignore) {
-    const u32 address=(ea&~0x40000000u)-0x80000000u;
+    const u32 address=(ea&~DR_NATIVE_ADDRESS_ALIAS)-DR_NATIVE_MEMORY_BASE;
     const u64 limit=(u64)address+bytes;
     if (limit>cpu->mem1_size || (address&4095u)>4096u-bytes)
         return NULL;
@@ -75,7 +75,7 @@ static inline u8* dr_native_plain_ram(const DrNativeCpu* cpu,u32 ea,unsigned byt
 /* Resolve exact ownership before deciding whether a scalar has a guest
  * observer. A page with a resident subrange can still contain ordinary RAM. */
 DR_NATIVE_INLINE u8* dr_native_resolve_scalar(const DrNativeCpu* cpu,u32 ea,unsigned bytes,u8 ignore) {
-    const u32 address=(ea&~0x40000000u)-0x80000000u;
+    const u32 address=(ea&~DR_NATIVE_ADDRESS_ALIAS)-DR_NATIVE_MEMORY_BASE;
     const u64 end=(u64)address+bytes;
     if (end>cpu->mem1_size)
         return NULL;

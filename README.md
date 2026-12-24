@@ -74,6 +74,46 @@ native stack. The DOL catalog exports `dr_native_instruction_state` and the
 CMake manifests record `DR_NATIVE_INSTRUCTION_STATE` /
 `DR_NATIVE_REL_INSTRUCTION_STATES` so a host can verify the selection.
 
+## Hosts with a flat guest address space (Wii U)
+
+`function-native-rpx MODULE NAME OUTPUT_DIRECTORY [--relocatable]` emits an RPX
+or RPL against `backend/native_function_flat_abi.h`. That ABI is versioned
+separately and shares no layout with the ABI above, which it leaves unchanged.
+
+- Guest address X is `mem+X` for all 32 bits. The host reserves 4 GiB and at
+  least 64 KiB behind it, and leaves unmapped guest pages inaccessible: an
+  access there is a host fault, and `instruction_pc` holds the guest PC. Loads
+  and stores are inline and big-endian, without a call, range test or mirror.
+  `DR_NATIVE_CHECKED=1` sends each access to the host's `dr_native_load*` and
+  `dr_native_store*` functions instead, from the same generated text.
+- `CPUState` is the register file and is complete at every call and callback.
+- After each call a body compares `state.pc` with the address it would go on
+  at and returns if they differ; the host's base loop dispatches `state.pc`.
+  `DR_NATIVE_LEAVE` forces that when the address matches.
+- Guest loads are plain accesses. Every local backward branch executes the
+  compiler barrier `DR_NATIVE_LOOP`, so a loop that polls memory sees other
+  writers. Do not compile bodies with link-time optimisation, and give every
+  slice a finite `deadline`.
+- Each entry has a gate byte. Setting it diverts direct calls as well, so a
+  redirect or an invalidated function needs no change to generated code.
+- `native_module.h` binds the shards to one `DrNativeModule`: entries, gates,
+  imports, exports and, with `--relocatable`, operands and the load bias.
+- Compile without FP contraction or fast-math. Results match `cpu/cpu.c`;
+  FPSCR status bits are not updated.
+
+Discovery reads code pointers from relocations and recovers the Green Hills
+switch, a run of branches behind its `bctr`, and the shared runs that restore
+registers through r11, which functions enter by a tail branch. `rpx_plan_create` also gives a
+loader the regions, relocations, import thunks and exports.
+
+`DR_NATIVE_ADDRESS_ALIAS`, `DR_NATIVE_LINK_BASE`, `DR_NATIVE_LINK_SIZE` and
+`DR_NATIVE_MEMORY_BASE` set the link window and mirror bit of the ordinary ABI;
+the defaults are the GameCube's.
+
+`ppc_mfspr`/`ppc_mtspr` admit the Espresso registers when the PVR's upper half
+is 0x7001: UPIR (1007, read only), HID4, BAT4-7, and the user-mode numbers
+896-905 of GQR0-7, HID2 and WPAR.
+
 The shared interpreter instruction bodies are in
 `include/powerpc/interpreter.inc`, moved from gc-wii-core. Native dispatchers
 use these after a compiled-code miss and count the work they actually execute.

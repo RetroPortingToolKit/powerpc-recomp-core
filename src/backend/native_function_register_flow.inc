@@ -118,10 +118,12 @@ static NativeRegisterFlow* native_register_flow(const DrNativeSymbols* symbols,
         if(next_relocation<emission->relocation_count &&
            emission->relocations[next_relocation].address==in->address) {
             const DrNativeRelocation* relocation=&emission->relocations[next_relocation++];
-            if(relocation->kind==DR_NATIVE_REL24) {
+            if(relocation->kind==DR_NATIVE_REL24 || relocation->kind==DR_NATIVE_IMPORT24) {
                 node->edge.kind=relocation->helper ? DR_NATIVE_SAVE_RESTORE :
                     (in->lk ? DR_NATIVE_CALL_FUNCTION : DR_NATIVE_BRANCH_FUNCTION);
                 node->edge.symbol=relocation->helper;
+            } else if(relocation->kind==DR_NATIVE_LOADED24) {
+                node->edge=(DrNativeTransfer){DR_NATIVE_UNBOUND,NULL,0,false};
             }
         }
         node->conditional=in->op!=PPC_OP_B && in->bo!=20u;

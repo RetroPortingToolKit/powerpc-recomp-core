@@ -463,14 +463,26 @@ static const u8 ppc_spr_access[1024] = {
     [1022] = SPR_RW,
 };
 
-/* Broadway adds BAT4..7 and HID4. The selected CPU model is exposed through
+/* Broadway and Espresso add BAT4..7 and HID4. The selected CPU model is exposed through
  * the read-only PVR; GameCube must retain illegal-SPR behavior here. These
  * registers retain architectural state even in the flat-memory host. */
 static u8 ppc_spr_permissions(const CPUState* cpu, u16 spr) {
     if (cpu->spr[287] == PPC_BROADWAY_PVR &&
         ((spr >= 560 && spr <= 575) || spr == 1011))
         return SPR_RW;
+    if (PPC_PVR_IS_ESPRESSO(cpu->spr[287])) {
+        if ((spr >= 560 && spr <= 575) || spr == PPC_SPR_HID4)
+            return SPR_RW;
+        if (spr == PPC_SPR_UPIR)
+            return SPR_RO;
+    }
     return spr < 1024 ? ppc_spr_access[spr] : 0;
+}
+
+/* The supervisor number of an Espresso user-mode register. */
+static u16 ppc_spr_canonical(const CPUState* cpu, u16 spr) {
+    return spr >= PPC_SPR_UGQR0 && spr <= PPC_SPR_UWPAR && PPC_PVR_IS_ESPRESSO(cpu->spr[287])
+               ? (u16)(spr + (PPC_SPR_GQR0 - PPC_SPR_UGQR0)) : spr;
 }
 
 static u16 ppc_spr_storage_index(u16 spr) {
@@ -487,6 +499,7 @@ static u16 ppc_spr_storage_index(u16 spr) {
 }
 
 u32 ppc_mfspr(CPUState* cpu, u16 spr, u32 cia) {
+    spr = ppc_spr_canonical(cpu, spr);
     switch (spr) {
     case 1:
         return cpu->xer;
@@ -527,6 +540,7 @@ u32 ppc_mfspr(CPUState* cpu, u16 spr, u32 cia) {
 }
 
 void ppc_mtspr(CPUState* cpu, u16 spr, u32 value, u32 cia) {
+    spr = ppc_spr_canonical(cpu, spr);
     switch (spr) {
     case 1:
         cpu->xer = value;

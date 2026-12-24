@@ -91,6 +91,7 @@ add_library(dr_frontend STATIC
     src/frontend/container/dol.c
     src/frontend/container/rel.c
     src/frontend/container/rpx.c
+    src/frontend/container/rpx_module.c
     src/frontend/container/ipl.c
     src/frontend/container/disc_extract.c
 )
@@ -127,6 +128,7 @@ add_library(dr_app STATIC
     src/app/database.c
     src/app/native_function.c
     src/app/native_function_rel.c
+    src/app/native_function_rpx.c
     src/app/setup.c
     src/app/paths.c
     src/app/pipeline.c
@@ -282,6 +284,76 @@ if(NOT WIN32)
     target_link_libraries(test_native_function_execute_spans PRIVATE m)
 endif()
 add_test(NAME native_function_execute_spans COMMAND test_native_function_execute_spans)
+
+# The same ABI over a caller's link window, without the GameCube mirror bit.
+add_executable(test_native_window tests/test_native_window.c src/backend/native_function_memory.c)
+target_include_directories(test_native_window PRIVATE ${DOLRECOMP_SRC})
+target_compile_definitions(test_native_window PRIVATE DR_NATIVE_ADDRESS_ALIAS=0u
+    DR_NATIVE_LINK_BASE=0x02000000u DR_NATIVE_LINK_SIZE=0x00100000u DR_NATIVE_MEMORY_BASE=0x10000000u)
+if(NOT WIN32)
+    target_link_libraries(test_native_window PRIVATE m)
+endif()
+add_test(NAME native_window COMMAND test_native_window)
+
+add_executable(test_rpx_module tests/test_rpx_module.c)
+target_link_libraries(test_rpx_module PRIVATE dr_analysis)
+add_test(NAME rpx_module COMMAND test_rpx_module)
+
+add_executable(test_espresso_spr_gen tests/test_espresso_spr_gen.c)
+target_link_libraries(test_espresso_spr_gen PRIVATE dr_backend)
+set(DR_ESPRESSO_SPR_SOURCE ${CMAKE_CURRENT_BINARY_DIR}/espresso_spr_generated.c)
+add_custom_command(OUTPUT ${DR_ESPRESSO_SPR_SOURCE}
+    COMMAND test_espresso_spr_gen ${DR_ESPRESSO_SPR_SOURCE} DEPENDS test_espresso_spr_gen VERBATIM)
+add_executable(test_espresso_spr tests/test_espresso_spr.c ${DR_ESPRESSO_SPR_SOURCE})
+target_link_libraries(test_espresso_spr PRIVATE dr_interpreter dr_cpu dr_backend)
+add_test(NAME espresso_spr COMMAND test_espresso_spr)
+
+# Carry, overflow and record results in every aliasing form, for the shared
+# interpreter and chunk code, against recorded hardware results.
+add_executable(test_integer_gen tests/test_integer_gen.c)
+target_link_libraries(test_integer_gen PRIVATE dr_backend)
+set(DR_INTEGER_SOURCE ${CMAKE_CURRENT_BINARY_DIR}/integer_generated.c)
+add_custom_command(OUTPUT ${DR_INTEGER_SOURCE}
+    COMMAND test_integer_gen ${DR_INTEGER_SOURCE} DEPENDS test_integer_gen VERBATIM)
+add_executable(test_integer_semantics tests/test_integer_semantics.c ${DR_INTEGER_SOURCE})
+target_link_libraries(test_integer_semantics PRIVATE dr_interpreter dr_cpu dr_backend)
+add_test(NAME integer_semantics COMMAND test_integer_semantics)
+
+# A synthetic RPL through function-native-rpx, its output compiled and run.
+# The host part is GNU C like the other emitted-code tests of this directory.
+if(CMAKE_SIZEOF_VOID_P EQUAL 8 AND NOT MSVC)
+    find_package(Threads REQUIRED)
+    set(_flat "${CMAKE_CURRENT_BINARY_DIR}/native_flat")
+    add_custom_command(OUTPUT "${_flat}/fixture.rpl"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${_flat}"
+        COMMAND test_rpx_module "${_flat}/fixture.rpl" DEPENDS test_rpx_module VERBATIM)
+    foreach(_link fixed relocatable)
+        set(_option)
+        if(_link STREQUAL "relocatable")
+            set(_option --relocatable)
+        endif()
+        set(_sources "${_flat}/${_link}/native_catalog.c" "${_flat}/${_link}/native_0000.c" "${_flat}/${_link}/native_0001.c" "${_flat}/${_link}/native_module.h")
+        add_custom_command(OUTPUT ${_sources}
+            COMMAND dolrecomp function-native-rpx "${_flat}/fixture.rpl" fixture "${_flat}/${_link}" ${_option}
+            DEPENDS dolrecomp "${_flat}/fixture.rpl" VERBATIM)
+        add_custom_target(native_flat_${_link} DEPENDS ${_sources})
+        foreach(_access window checked)
+            set(_test test_native_flat_${_link}_${_access})
+            add_executable(${_test} tests/test_native_flat_execute.c ${_sources} src/backend/native_function_flat.c)
+            add_dependencies(${_test} native_flat_${_link})
+            target_include_directories(${_test} PRIVATE "${_flat}/${_link}")
+            target_compile_options(${_test} PRIVATE -ffp-contract=off -fwrapv -fno-strict-aliasing)
+            target_link_libraries(${_test} PRIVATE dr_interpreter dr_cpu dr_backend Threads::Threads)
+            if(_access STREQUAL "checked")
+                target_compile_definitions(${_test} PRIVATE DR_NATIVE_CHECKED=1)
+            endif()
+            if(_link STREQUAL "relocatable")
+                target_compile_definitions(${_test} PRIVATE FLAT_BIAS=0x04010000u)
+            endif()
+            add_test(NAME native_flat_${_link}_${_access} COMMAND ${_test} "${_flat}/fixture.rpl")
+        endforeach()
+    endforeach()
+endif()
 
 # Compile the consumer-supplied interpreter interface with the existing CPU
 # helpers, and exercise normal retirement, observed memory and guest traps.

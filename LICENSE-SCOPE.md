@@ -4,6 +4,9 @@ The repository's current aggregate license classification is `GPL-3.0-or-later`.
 
 DolRecomp/ExpansionPak and other imported GPL contributions retain LICENSE, SPDX headers and UPSTREAM.md. The combined implementation remains GPL. Existing separately MIT-labelled owner pieces retain their MIT terms.
 
+The Wii U module reader, `src/frontend/container/rpx_module.{c,h}`, is
+MPL-2.0 ([LICENSES/MPL-2.0.txt](LICENSES/MPL-2.0.txt)) because it adapts Cemu.
+
 Matthew Stanley (also credited as Matthew Stan or Matt Stanley) additionally
 offers all contributions for which he holds copyright in this repository under
 the MIT terms in [LICENSES/MATTHEW-STANLEY-MIT.txt](LICENSES/MATTHEW-STANLEY-MIT.txt). This grant includes his

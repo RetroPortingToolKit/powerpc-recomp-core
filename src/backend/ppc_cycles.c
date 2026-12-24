@@ -24,7 +24,15 @@
 
 #include "ppc_cycles.h"
 
+static bool s_unit_cycles;
+
+void dr_ppc_set_unit_cycles(bool enabled) {
+    s_unit_cycles = enabled;
+}
+
 u32 dr_ppc_num_cycles(PPCOpcode op) {
+    if (s_unit_cycles)
+        return 1;
     switch (op) {
     /* Sentinels: never a real decoded instruction. */
     case PPC_OP_UNKNOWN:      return 1;

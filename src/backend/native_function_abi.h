@@ -3,6 +3,7 @@
 #define DOLRECOMP_NATIVE_FUNCTION_ABI_H
 
 #include "common/types.h"
+#include "backend/native_function_ops.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -12,18 +13,28 @@
 #define DR_NATIVE_GUEST_PC(pc) (pc)
 #define DR_NATIVE_CANONICAL_PC(pc) (pc)
 #endif
-/* Cold paths (FP-unavailable delivery) stay out of the hot code layout. */
-#if defined(__GNUC__) || defined(__clang__)
-#define DR_NATIVE_UNLIKELY(x) __builtin_expect(!!(x),0)
-#else
-#define DR_NATIVE_UNLIKELY(x) (x)
+/* Guest placement of linked code and of the mem1 view. The defaults are the
+ * GameCube/Wii cached window with its uncached mirror (bit 30) folded away.
+ * One build uses one window: define the same values for the generated sources,
+ * native_function_memory.c and the host. A machine without the mirror sets
+ * DR_NATIVE_ADDRESS_ALIAS to 0. */
+#ifndef DR_NATIVE_ADDRESS_ALIAS
+#define DR_NATIVE_ADDRESS_ALIAS 0x40000000u
+#endif
+#ifndef DR_NATIVE_LINK_BASE
+#define DR_NATIVE_LINK_BASE 0x80000000u
+#endif
+#ifndef DR_NATIVE_LINK_SIZE
+#define DR_NATIVE_LINK_SIZE 0x01800000u
+#endif
+#ifndef DR_NATIVE_MEMORY_BASE
+#define DR_NATIVE_MEMORY_BASE 0x80000000u
 #endif
 
 #define DR_NATIVE_FUNCTION_ABI_VERSION 8u
 
 typedef struct DrNativeCpu DrNativeCpu;
 typedef void (*DrNativeFunction)(DrNativeCpu*, u8* mem);
-typedef struct { f64 lane[2]; } DrNativeFloat;
 /* Call-return continuation points of one function. Each point is the
  * canonical address after a guest call, where the full architectural state
  * is published. `run` enters the body at cpu->continue_pc. */
@@ -155,7 +166,7 @@ struct DrNativeCpu {
 static inline bool dr_native_enter_selected(const DrNativeCpu* cpu,u32 pc) {
     const u32* pages=cpu->enter_pages;
     if(!pages)return true;
-    const u32 page=((pc&~0x40000000u)-cpu->enter_base)>>12;
+    const u32 page=((pc&~DR_NATIVE_ADDRESS_ALIAS)-cpu->enter_base)>>12;
     return page>=cpu->enter_page_count || ((pages[page>>5]>>(page&31u))&1u)!=0;
 }
 
@@ -192,133 +203,14 @@ static inline _Noreturn void dr_native_miss(DrNativeCpu* cpu,u32 site,u32 target
 }
 
 static inline DrNativeFunction dr_native_linked(DrNativeCpu* cpu, u32 pc, u32 target) {
-    const u32 canonical = target & ~0x40000000u;
-    if (cpu->linked && canonical - 0x80000000u < 0x01800000u) {
-        const DrNativeFunction entry = cpu->linked[(canonical - 0x80000000u) >> 2];
+    const u32 offset = (target & ~DR_NATIVE_ADDRESS_ALIAS) - DR_NATIVE_LINK_BASE;
+    if (cpu->linked && offset < DR_NATIVE_LINK_SIZE) {
+        const DrNativeFunction entry = cpu->linked[offset >> 2];
         if (entry)
             return entry;
     }
     dr_native_miss(cpu, pc, target,DR_NATIVE_MISS_TARGET);
 }
-
-static inline bool dr_native_cond(u32 cr, u32* ctr, unsigned bo, unsigned bi) {
-    if (!(bo & 4u))
-        --*ctr;
-    const bool count = (bo & 4u) || ((*ctr != 0) != ((bo & 2u) != 0));
-    const bool condition = (bo & 16u) || (((cr >> (31u-bi)) & 1u) == ((bo >> 3) & 1u));
-    return count && condition;
-}
-
-static inline u32 dr_native_compare(u32 cr, u32 xer, unsigned field, bool less,
-                                    bool greater) {
-    const unsigned shift = 28u - 4u*field;
-    const u32 flags = (less ? 8u : greater ? 4u : 2u) | (xer >> 31);
-    return (cr & ~(15u << shift)) | (flags << shift);
-}
-
-static inline u32 dr_native_add(u32 left, u32 right, u32 carry, u32* xer,
-                               bool record_carry, bool record_overflow) {
-    const u64 result = (u64)left + right + carry;
-    if (record_carry)
-        *xer = (*xer & ~0x20000000u) | ((u32)(result >> 32) << 29);
-    if (record_overflow) {
-        const s64 value = (s64)(s32)left + (s32)right + carry;
-        *xer = (*xer & ~0x40000000u) |
-               ((value > INT32_MAX || value < INT32_MIN) ? 0xc0000000u : 0);
-    }
-    return (u32)result;
-}
-
-static inline u32 dr_native_rotate_left(u32 value, unsigned shift) {
-    shift &= 31u;
-    return (value << shift) | (value >> ((32u-shift) & 31u));
-}
-
-static inline u32 dr_native_shift_signed(u32 value, unsigned shift, u32* xer) {
-    shift &= 63u;
-    const bool negative = (value >> 31) != 0;
-    const unsigned amount = shift < 32 ? shift : 31u;
-    const u32 discarded = shift < 32 ? value & ((1u << amount)-1u) : value;
-    *xer = (*xer & ~0x20000000u) | ((negative && discarded) ? 0x20000000u : 0);
-    const u32 fill = negative ? ~0u : 0u;
-    return (value >> amount) | (fill ^ (fill >> amount));
-}
-
-static inline u32 dr_native_clz(u32 value) {
-#if defined(__GNUC__) || defined(__clang__)
-    return value ? (u32)__builtin_clz(value) : 32u;
-#else
-    u32 count = 32u;
-    for (; value; value >>= 1)
-        --count;
-    return count;
-#endif
-}
-
-static inline u32 dr_native_swap16(u32 value) {
-    return ((value & 255u) << 8) | ((value >> 8) & 255u);
-}
-
-static inline u32 dr_native_swap32(u32 value) {
-    return ((value & 0xffu) << 24) | ((value & 0xff00u) << 8) |
-           ((value >> 8) & 0xff00u) | (value >> 24);
-}
-
-static inline u32 dr_native_divide(u32 numerator, u32 denominator, bool sign,
-                                  bool record_overflow, u32* xer) {
-    const bool overflow = denominator == 0 || (sign && numerator == 0x80000000u && denominator == ~0u);
-    if (record_overflow)
-        *xer = (*xer & ~0x40000000u) | (overflow ? 0xc0000000u : 0);
-    if (overflow)
-        return sign && (numerator >> 31) ? ~0u : 0u;
-    return sign ? (u32)((s32)numerator / (s32)denominator) : numerator / denominator;
-}
-
-/* Load a complete scalar without assuming alignment or aliasing. */
-#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
-#define DR_NATIVE_BIG_ENDIAN 1
-#elif defined(_WIN32) || (defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
-#define DR_NATIVE_BIG_ENDIAN 0
-#endif
-static inline u32 dr_native_read_be(const u8* memory, unsigned size) {
-    if (size == 1)
-        return memory[0];
-#if defined(DR_NATIVE_BIG_ENDIAN)
-    if (size == 2) {
-        u16 value;
-        memcpy(&value,memory,2);
-        return DR_NATIVE_BIG_ENDIAN ? value : dr_native_swap16(value);
-    }
-    u32 value;
-    memcpy(&value,memory,4);
-    return DR_NATIVE_BIG_ENDIAN ? value : dr_native_swap32(value);
-#else
-    if (size == 2)
-        return ((u32)memory[0] << 8) | memory[1];
-    return ((u32)memory[0] << 24) | ((u32)memory[1] << 16) |
-           ((u32)memory[2] << 8) | memory[3];
-#endif
-}
-
-static inline void dr_native_write_be(u8* memory, unsigned size, u32 value) {
-#if defined(DR_NATIVE_BIG_ENDIAN)
-    if (size == 2) {
-        const u16 converted=(u16)(DR_NATIVE_BIG_ENDIAN ? value : dr_native_swap16(value));
-        memcpy(memory,&converted,2);
-        return;
-    }
-    if (size == 4) {
-        const u32 converted=DR_NATIVE_BIG_ENDIAN ? value : dr_native_swap32(value);
-        memcpy(memory,&converted,4);
-        return;
-    }
-#endif
-    for (unsigned i = size; i; --i) {
-        memory[i-1] = (u8)value;
-        value >>= 8;
-    }
-}
-#undef DR_NATIVE_BIG_ENDIAN
 
 static inline bool dr_native_range_overlaps(u64 range,u32 offset,u32 limit) {
     return (u32)range<limit && offset<(u32)(range>>32);
@@ -346,7 +238,7 @@ u8* dr_native_mem1_tagged(const DrNativeCpu*,u32 address,u32 limit);
 /* Look up detailed ownership only on flagged pages. The generated code may
  * use this once for a proven stack span that needs no ordered observations. */
 DR_NATIVE_INLINE u8* dr_native_mem1(const DrNativeCpu* cpu,u32 ea,unsigned bytes) {
-    const u32 address = (ea & ~0x40000000u) - 0x80000000u;
+    const u32 address = (ea & ~DR_NATIVE_ADDRESS_ALIAS) - DR_NATIVE_MEMORY_BASE;
     const u64 limit = (u64)address + bytes;
     if (!bytes || bytes>4096u || limit > cpu->mem1_size)
         return NULL;

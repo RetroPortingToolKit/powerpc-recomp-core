@@ -2,6 +2,7 @@
 #include "backend/native_function_emit.h"
 #include "backend/native_function_abi.h"
 #include "backend/ppc_cycles.h"
+#include "cpu/cpu.h"
 #include <stdlib.h>
 
 enum {
@@ -37,7 +38,21 @@ typedef struct {
     /* Each FP-availability site returns from the body's one shared
      * FP-unavailable block through its own label. */
     NativeFpSites* fp_sites;
+    /* native_function_flat_abi.h instead of native_function_abi.h. */
+    bool flat;
+    const char* suffix;
 } NativeRegisters;
+
+/* How a body reaches guest memory: through the unchecked host view, through
+ * the checked helpers, or by the build's choice in the flat ABI. */
+typedef enum { NATIVE_RAW, NATIVE_CHECKED, NATIVE_FLAT } NativeAccess;
+
+static u32 native_register(unsigned reg);
+static void emit_flat_reload(FILE* out, const NativeRegisters* regs);
+static void emit_flat_loop(FILE* out, u32 pc, const NativeRegisters* regs);
+static void emit_flat_exit(FILE* out, const PPCInst* in, const NativeRegisters* regs);
+static void emit_flat_fp_check(FILE* out, const PPCInst* in, const NativeRegisters* regs);
+static bool emit_flat_float_math(FILE* out, const PPCInst* in);
 
 /* Publish referenced registers at caller/service boundaries, including the
  * callee bank needed by an interpreter continuation. */
@@ -76,6 +91,10 @@ static u32 emit_register_copy(FILE* out, u32 mask, const char* to, const char* f
 }
 
 static void emit_reload(FILE* out, const NativeRegisters* regs) {
+    if (regs->flat) {
+        emit_flat_reload(out, regs);
+        return;
+    }
     /* Register collection includes every operand, even destinations and
      * implicit uses. Loading that superset before any entry label covers
      * all read-before-definition paths, including partial FP lane writes. */
@@ -124,6 +143,10 @@ static void emit_resume_check(FILE* out,const NativeRegisters* regs) {
 }
 
 static void emit_fuel_check(FILE* out, u32 pc, const NativeRegisters* regs) {
+    if (regs->flat) {
+        emit_flat_loop(out, pc, regs);
+        return;
+    }
     fputs("    if (work >= cpu->deadline) {\n", out);
     emit_publish(out,regs);
     fprintf(out, "    cpu->service(cpu, DR_NATIVE_GUEST_PC(0x%08Xu));\n", pc);
@@ -142,6 +165,10 @@ static void emit_clock_reload(FILE* out) {
     fputs("    work = cpu->work;\n",out);
 }
 static void emit_fault(FILE* out, const PPCInst* in,const NativeRegisters* regs) {
+    if (regs->flat) {
+        emit_flat_exit(out, in, regs);
+        return;
+    }
     emit_register_copy(out,regs->gpr,"cpu->gpr","r");
     fputs("    cpu->cr=cr; cpu->lr=lr; cpu->ctr=ctr; cpu->xer=xer;\n",out);
     if(regs->floating) {
@@ -169,6 +196,10 @@ static void emit_reload(FILE* out, const NativeRegisters* regs);
  * at the body's top block level, so no block-scoped local is live across the
  * jump; the published and reloaded state is the same as a per-site copy. */
 static void emit_fp_check(FILE* out,const PPCInst* in,const NativeRegisters* regs) {
+    if (regs->flat) {
+        emit_flat_fp_check(out, in, regs);
+        return;
+    }
     NativeFpSites* sites=regs->fp_sites;
     if(sites->count==sites->capacity) {
         const u32 capacity=sites->capacity ? sites->capacity*2u : 16u;
@@ -268,11 +299,11 @@ static void emit_address(FILE* out, const PPCInst* in, unsigned flags, const cha
         fprintf(out, "%s;\n", immediate);
 }
 
-static const char* timing_arguments(bool checked) {
-    return checked ? "true, work" : "false, 0";
+static const char* timing_arguments(NativeAccess access) {
+    return access == NATIVE_FLAT ? "DR_NATIVE_CHECKED, work" : access == NATIVE_CHECKED ? "true, work" : "false, 0";
 }
 
-static void emit_memory(FILE* out, const PPCInst* in, bool checked, IntegerMemory op,
+static void emit_memory(FILE* out, const PPCInst* in, NativeAccess checked, IntegerMemory op,
                         const char* immediate) {
     emit_address(out, in, op.flags, immediate);
     const char* swap = op.bytes == 4 ? "dr_native_swap32" : "dr_native_swap16";
@@ -296,7 +327,7 @@ static void emit_memory(FILE* out, const PPCInst* in, bool checked, IntegerMemor
     fputs("    }\n", out);
 }
 
-static void emit_multi_memory(FILE* out, const PPCInst* in, bool checked, const char* immediate) {
+static void emit_multi_memory(FILE* out, const PPCInst* in, NativeAccess checked, const char* immediate) {
     const bool store = in->op == PPC_OP_STMW;
     emit_address(out, in, 0, immediate);
     const unsigned first = store ? in->rS : in->rD;
@@ -405,15 +436,20 @@ static void emit_storage_effect(FILE* out, const PPCInst* in, const char* operat
         fputs("    }\n", out);
 }
 
+static void emit_save_restore(FILE* out, const DrNativeSymbol* helper, NativeAccess checked, bool lean);
+static void emit_local_switch(FILE* out, u32 pc, const u32* targets, size_t count, const NativeRegisters* regs);
 #include "native_function_fp_emit.inc"
+#include "native_function_flat_emit.inc"
 
-static void emit_body(FILE* out, const PPCInst* in, bool checked, const NativeRegisters* regs,
+static void emit_body(FILE* out, const PPCInst* in, NativeAccess checked, const NativeRegisters* regs,
                       const DrNativeRelocation* relocation) {
     char immediate[64];
     if (relocation)
         snprintf(immediate, sizeof(immediate), "(u32)(s32)(s16)DR_NATIVE_OPERAND(%u)", relocation->operand);
     else
         snprintf(immediate, sizeof(immediate), "0x%08Xu", (u32)(s32)in->simm);
+    if (regs->flat && emit_flat_body(out, in, regs))
+        return;
     if (native_fp_op(in->op)) {
         emit_fp_check(out,in,regs);
         if(emit_float(out,in,checked,immediate,regs))return;
@@ -655,7 +691,7 @@ static void emit_local_switch(FILE* out, u32 pc, const u32* targets, size_t coun
     fputs("    }\n", out);
 }
 
-static void emit_save_restore(FILE* out, const DrNativeSymbol* helper, bool checked, bool lean) {
+static void emit_save_restore(FILE* out, const DrNativeSymbol* helper, NativeAccess checked, bool lean) {
     const bool fp = helper->kind == DR_NATIVE_SAVE_FPR || helper->kind == DR_NATIVE_RESTORE_FPR;
     const bool save = helper->kind == DR_NATIVE_SAVE_GPR || helper->kind == DR_NATIVE_SAVE_FPR;
     const unsigned width = fp ? 8u : 4u;
@@ -704,6 +740,10 @@ static void emit_call_return_check(FILE* out,u32 site) {
 
 static void emit_transfer(FILE* out, const PPCInst* in, DrNativeTransfer edge,
                           const DrNativeEmission* emission, const NativeRegisters* regs) {
+    if (regs->flat) {
+        emit_flat_transfer(out, in, edge, emission, regs);
+        return;
+    }
     if(edge.kind==DR_NATIVE_SAVE_RESTORE && fpr_helper(edge.symbol))emit_fp_check(out,in,regs);
     const bool conditional = in->op != PPC_OP_B && in->bo != 20u;
     const bool indirect = edge.kind == DR_NATIVE_BRANCH_INDIRECT || edge.kind == DR_NATIVE_CALL_INDIRECT;
@@ -788,7 +828,7 @@ static void emit_transfer(FILE* out, const PPCInst* in, DrNativeTransfer edge,
 }
 
 static void emit_relocated_branch(FILE* out,const PPCInst* in,const DrNativeRelocation* relocation,
-                                  const NativeRegisters* regs,bool checked) {
+                                  const NativeRegisters* regs,NativeAccess checked) {
     if(fpr_helper(relocation->helper))emit_fp_check(out,in,regs);
     fprintf(out, "    { const u32 site = DR_NATIVE_GUEST_PC(0x%08Xu);\n"
                  "    const u32 displacement = DR_NATIVE_OPERAND(%u) & 0x03fffffcu;\n"
@@ -842,6 +882,10 @@ static void include_instruction_registers(NativeRegisters* regs, const PPCInst* 
     } else if (in->op == PPC_OP_LMW || in->op == PPC_OP_STMW) {
         regs->gpr |= native_register(in->rA) |
                      (UINT32_MAX << (in->op == PPC_OP_LMW ? in->rD : in->rS));
+    } else if (regs->flat && (in->op == PPC_OP_LSWI || in->op == PPC_OP_STSWI)) {
+        regs->gpr |= native_register(in->rA);
+        for (unsigned i = 0; i < string_words(in); ++i)
+            regs->gpr |= native_register(((in->op == PPC_OP_LSWI ? in->rD : in->rS) + i) & 31u);
     } else {
         regs->gpr |= native_register(in->rD) | native_register(in->rS) |
                      native_register(in->rA) | native_register(in->rB);
@@ -860,6 +904,85 @@ static void include_spill_registers(NativeRegisters* regs, const DrNativeSymbol*
 }
 #include "native_function_register_flow.inc"
 
+/* One function for native_function_flat_abi.h. Analysis is the caller's. */
+static void emit_flat_function(FILE* out, const DrNativeSymbols* symbols, const DrNativeSymbol* function,
+                               const PPCInst* instructions, u32 count, const DrNativeEmission* emission,
+                               NativeRegisters* regs, const NativeRegisterFlow* flow, const u8* leaders,
+                               u8 label, const u32* points, size_t point_count) {
+    const u32 entry = function->address;
+    const char* suffix = regs->suffix;
+    fprintf(out, "static void dr_native_body_%08X(DrNativeCpu* cpu, u8* mem, u32 start) {\n"
+                 "    (void)mem;\n    u32 r[32], cr, lr, ctr, xer;\n    u64 work;\n", entry);
+    if (regs->floating)
+        fputs("    DrNativeFloat f[32];\n    u32 fpscr;\n    bool fp_ready;\n", out);
+    fputs("    u32 leave_pc = 0, leave_left = 0; (void)leave_pc; (void)leave_left;\n", out);
+    emit_flat_reload(out, regs);
+    if (point_count) {
+        fputs("    if (start) {\n    switch (DR_NATIVE_CANONICAL_PC(start)) {\n", out);
+        for (size_t i = 0; i < point_count; ++i)
+            fprintf(out, "    case 0x%08Xu: goto loc_%08X;\n", points[i], points[i]);
+        fputs("    default: return;\n    }\n    }\n", out);
+    } else {
+        fputs("    (void)start;\n", out);
+    }
+    regs->dirty = 0;
+    emit_flat_fuel_check(out, entry, regs);
+    size_t next_relocation = 0;
+    for (u32 i = 0; i < count; ++i) {
+        const PPCInst* in = &instructions[i];
+        regs->remaining_cycles = 0;
+        for (u32 j = i; j < count && (j == i || !leaders[j]); ++j)
+            regs->remaining_cycles += dr_ppc_num_cycles(instructions[j].op);
+        regs->dirty = flow[i].reached ? flow[i].incoming | flow[i].writes : UINT64_MAX;
+        if (leaders[i]) {
+            if (leaders[i] & label)
+                fprintf(out, "loc_%08X: ;\n", in->address);
+            fprintf(out, "    work += %uu;\n", regs->remaining_cycles);
+        }
+        const DrNativeRelocation* relocation = NULL;
+        if (next_relocation < emission->relocation_count &&
+            emission->relocations[next_relocation].address == in->address) {
+            relocation = &emission->relocations[next_relocation++];
+            if (relocation->kind == DR_NATIVE_IMPORT24) {
+                emit_flat_import(out, in, relocation->operand, regs);
+                continue;
+            }
+            if (relocation->kind == DR_NATIVE_LOADED24) {
+                emit_flat_exit(out, in, regs);
+                continue;
+            }
+        }
+        const DrNativeTransfer edge = dr_native_transfer(symbols, function, in);
+        if (edge.kind == DR_NATIVE_STRAIGHT_LINE)
+            emit_body(out, in, NATIVE_FLAT, regs, relocation);
+        else
+            emit_flat_transfer(out, in, edge, emission, regs);
+    }
+    /* Falling off the end continues at the next guest address. */
+    regs->dirty = UINT64_MAX;
+    emit_flat_publish(out, regs, 0);
+    fprintf(out, "    cpu->state.pc = DR_NATIVE_GUEST_PC(0x%08Xu);\n    return;\n", entry + function->size);
+    emit_flat_exit_block(out, regs);
+    fprintf(out, "}\nvoid dr_native_%08X%s(DrNativeCpu* cpu, u8* mem) {\n"
+                 "    if (DR_NATIVE_UNLIKELY(DR_NATIVE_GATE(%zu))) {\n"
+                 "    cpu->state.pc = DR_NATIVE_GUEST_PC(0x%08Xu);\n"
+                 "    cpu->divert(cpu, DR_NATIVE_GUEST_PC(0x%08Xu));\n    return;\n    }\n"
+                 "    dr_native_body_%08X(cpu, mem, 0);\n}\n",
+            entry, suffix, emission->index, entry, entry, entry);
+    if (point_count) {
+        fprintf(out, "static void dr_native_continue_%08X(DrNativeCpu* cpu, u8* mem) {\n"
+                     "    dr_native_body_%08X(cpu, mem, cpu->state.pc);\n}\n"
+                     "static const u32 dr_native_points_%08X[] = {", entry, entry, entry);
+        for (size_t i = 0; i < point_count; ++i)
+            fprintf(out, "%s0x%08Xu", i ? "," : "", points[i]);
+        fprintf(out, "};\nconst DrNativeContinuations dr_native_continuations_%08X%s = "
+                     "{dr_native_continue_%08X,%zu,dr_native_points_%08X};\n",
+                entry, suffix, entry, point_count, entry);
+    } else {
+        fprintf(out, "const DrNativeContinuations dr_native_continuations_%08X%s = {0};\n", entry, suffix);
+    }
+}
+
 bool dr_emit_native_function(FILE* out, const DrNativeSymbols* symbols,
                              const DrNativeSymbol* function, const PPCInst* instructions,
                              const DrNativeEmission* emission) {
@@ -870,7 +993,11 @@ bool dr_emit_native_function(FILE* out, const DrNativeSymbols* symbols,
     const size_t target_count=emission->target_count;
     const DrNativeRelocation* relocations=emission->relocations;
     const size_t relocation_count=emission->relocation_count;
-    const bool checked_memory=emission->checked_memory;
+    const NativeAccess access=emission->flat ? NATIVE_FLAT : emission->checked_memory ? NATIVE_CHECKED : NATIVE_RAW;
+    /* The flat ABI has fibers and gates in place of these single-title hooks. */
+    if(emission->flat && (emission->rel_action!=DR_NATIVE_REL_NO_TRANSITION || emission->observe_entry ||
+       emission->observe_scope || emission->timebase_wait || emission->thread_save_site || emission->thp_call_site))
+        return false;
     for(size_t i=0;i<relocation_count;++i) {
         const DrNativeRelocation* relocation=relocations+i;
         const u32 offset=relocation->address-function->address;
@@ -880,7 +1007,7 @@ bool dr_emit_native_function(FILE* out, const DrNativeSymbols* symbols,
         const u32 primary=in->raw>>26;
         switch(relocation->kind) {
         case DR_NATIVE_ADDR16_LO:
-            if(primary!=13u && primary!=14u && primary!=24u && (primary<32u || primary>55u))return false;
+            if((primary!=12u || !emission->flat) && primary!=13u && primary!=14u && primary!=24u && (primary<32u || primary>55u))return false;
             break;
         case DR_NATIVE_ADDR16_HI:
         case DR_NATIVE_ADDR16_HA:
@@ -889,11 +1016,15 @@ bool dr_emit_native_function(FILE* out, const DrNativeSymbols* symbols,
         case DR_NATIVE_REL24:
             if(in->op!=PPC_OP_B || (in->raw&2u))return false;
             if(relocation->helper && relocation->helper->kind<DR_NATIVE_SAVE_GPR)return false;
+            if(emission->flat)return false; /* Resolved by the front end. */
+            break;
+        case DR_NATIVE_IMPORT24: case DR_NATIVE_LOADED24:
+            if(in->op!=PPC_OP_B || (in->raw&2u) || !emission->flat)return false;
             break;
         default:return false;
         }
     }
-    enum { BLOCK_START = 1, BRANCH_TARGET = 2 };
+    enum { BLOCK_START = 1, BRANCH_TARGET = 2, ENTRY_POINT = 4 };
     u8* leaders = calloc(count, sizeof(*leaders));
     if (!leaders)
         return false;
@@ -908,7 +1039,8 @@ bool dr_emit_native_function(FILE* out, const DrNativeSymbols* symbols,
         leaders[offset/4u] |= BLOCK_START | BRANCH_TARGET;
     }
     NativeFpSites fp_sites={0};
-    NativeRegisters registers={.lean=emission->lean,.fp_sites=&fp_sites};
+    NativeRegisters registers={.lean=emission->lean || emission->flat,.fp_sites=&fp_sites,
+        .flat=emission->flat,.suffix=emission->symbol_suffix ? emission->symbol_suffix : ""};
     const NativeRegisters* regs=&registers;
     /* A guest call returns with complete published state. Its return point
      * is a native continuation entry unless the function has entry or exit
@@ -938,11 +1070,11 @@ bool dr_emit_native_function(FILE* out, const DrNativeSymbols* symbols,
         }
         if(next_relocation<relocation_count && relocations[next_relocation].address==in->address) {
             const DrNativeRelocation* relocation=relocations+next_relocation++;
-            if(relocation->kind==DR_NATIVE_REL24) {
+            if(relocation->kind==DR_NATIVE_REL24 || relocation->kind==DR_NATIVE_IMPORT24 || relocation->kind==DR_NATIVE_LOADED24) {
                 if(relocation->helper)include_spill_registers(&registers,relocation->helper);
                 if(i+1<count)leaders[i+1]|=BLOCK_START;
                 if(continuable && in->lk && !relocation->helper && i+1<count) {
-                    leaders[i+1]|=BRANCH_TARGET;
+                    leaders[i+1]|=BRANCH_TARGET|ENTRY_POINT;
                     points[point_count++]=in->address+4u;
                 }
                 continue;
@@ -957,9 +1089,25 @@ bool dr_emit_native_function(FILE* out, const DrNativeSymbols* symbols,
             leaders[i+1] |= BLOCK_START;
         if (continuable && (edge.kind == DR_NATIVE_CALL_FUNCTION || edge.kind == DR_NATIVE_CALL_INDIRECT) &&
             in->lk && i+1 < count) {
-            leaders[i+1] |= BRANCH_TARGET;
+            leaders[i+1] |= BRANCH_TARGET | ENTRY_POINT;
             points[point_count++] = in->address + 4u;
         }
+        if (emission->flat) {
+            /* Every place that can call service can also be entered. */
+            if (edge.kind == DR_NATIVE_BRANCH_LOCAL && edge.local_back_edge)
+                leaders[(edge.target-function->address)/4u] |= ENTRY_POINT;
+            if (edge.kind == DR_NATIVE_BRANCH_INDIRECT)
+                for (size_t t = 0; t < target_count && local_targets[t] <= in->address; ++t)
+                    leaders[(local_targets[t]-function->address)/4u] |= ENTRY_POINT;
+        }
+    }
+    if (emission->flat) {
+        /* The start too: there the gate and the deadline are not tested. */
+        leaders[0] |= BRANCH_TARGET | ENTRY_POINT;
+        point_count=0;
+        for (u32 i = 0; i < count; ++i)
+            if (leaders[i] & ENTRY_POINT)
+                points[point_count++] = function->address + i*4u;
     }
     const bool saving_thread=emission->thread_save_site>=function->address &&
         emission->thread_save_site-function->address<function->size;
@@ -982,6 +1130,14 @@ bool dr_emit_native_function(FILE* out, const DrNativeSymbols* symbols,
         free(points);
         free(leaders);
         return false;
+    }
+    if (registers.flat) {
+        emit_flat_function(out,symbols,function,instructions,count,emission,&registers,flow,leaders,
+                           BRANCH_TARGET,points,point_count);
+        free(points);
+        free(flow);
+        free(leaders);
+        return !fp_sites.failed && !ferror(out);
     }
     fprintf(out,"static void dr_native_body_%08X(DrNativeCpu*,u8*);\n"
                 "void dr_native_%08X(DrNativeCpu* cpu,u8* mem) {\n",function->address,function->address);
@@ -1064,7 +1220,7 @@ bool dr_emit_native_function(FILE* out, const DrNativeSymbols* symbols,
         }
         const u32 relocation_pc=next_relocation<relocation_count ?
             relocations[next_relocation].address : UINT32_MAX;
-        if(checked_memory) {
+        if(access==NATIVE_CHECKED) {
             const u32 after=emit_stack_span(out,instructions,leaders,i,count,
                 relocation_pc,emission->timebase_wait,regs);
             if(after!=i) {
@@ -1076,13 +1232,13 @@ bool dr_emit_native_function(FILE* out, const DrNativeSymbols* symbols,
         if(next_relocation<relocation_count && relocation_pc==in->address) {
             relocation=relocations+next_relocation++;
             if(relocation->kind==DR_NATIVE_REL24) {
-                emit_relocated_branch(out,in,relocation,regs,checked_memory);
+                emit_relocated_branch(out,in,relocation,regs,access);
                 continue;
             }
         }
         const DrNativeTransfer edge = dr_native_transfer(symbols, function, in);
         if (edge.kind == DR_NATIVE_STRAIGHT_LINE)
-            emit_body(out, in, checked_memory, regs, relocation);
+            emit_body(out, in, access, regs, relocation);
         else
             emit_transfer(out,in,edge,emission,regs);
     }

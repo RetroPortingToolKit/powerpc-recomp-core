@@ -1,0 +1,361 @@
+/* SPDX-License-Identifier: MIT */
+#include "app/native_function.h"
+#include "analysis/function_discovery.h"
+#include "backend/native_function_emit.h"
+#include "backend/ppc_cycles.h"
+#include "frontend/container/rpx_module.h"
+#include "platform/fs.h"
+#include <ctype.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* function-native-rpx: host functions and one DrNativeModule for a Wii U RPX
+ * or RPL, for backend/native_function_flat_abi.h.
+ *
+ * A module at its link addresses needs operands only for imported data. A
+ * relocatable one reads every relocated instruction field from its operand
+ * table, so one compilation serves every load address. */
+enum { SHARD_WORDS = 1024 };
+
+typedef struct {
+    RpxModule module;
+    RpxPlan plan;
+    DrNativeSymbols symbols;
+    u32* targets; /* local switch targets, sorted */
+    size_t target_count;
+    DrNativeRelocation* fields; /* by address */
+    size_t field_count, operand_count;
+    const char* name;
+    char suffix[80];
+    bool relocatable;
+} Rpx;
+
+static u64 digest(const u8* bytes, u32 size) {
+    u64 value = 0xcbf29ce484222325ull;
+    for (u32 i = 0; i < size; ++i)
+        value = (value ^ bytes[i]) * 0x100000001b3ull;
+    return value;
+}
+
+static const u8* image_bytes(const RpxModule* module, u32 address, u32 size) {
+    const RpxSection* section = rpx_module_section_at(module, address);
+    return section && section->data && size <= section->size - (address - section->address)
+               ? section->data + (address - section->address) : NULL;
+}
+
+static bool discover(Rpx* rpx, DrDiscoveryStats* stats) {
+    const RpxPlan* plan = &rpx->plan;
+    DrDiscoveryRange* text = calloc(plan->section_count + 1u, sizeof(*text));
+    DrDiscoveryRange* data = calloc(plan->section_count + 1u, sizeof(*data));
+    u32* entries = malloc((plan->export_count + 1u) * sizeof(*entries));
+    DrDiscoveryPointer* pointers = malloc((plan->relocation_count + 1u) * sizeof(*pointers));
+    u32* loaded = malloc((plan->word_count + 1u) * sizeof(*loaded));
+    bool ok = text && data && entries && pointers && loaded;
+    DrDiscoveryInput input = {.text = text, .data = data, .entries = entries, .pointers = pointers, .loaded = loaded,
+                              .relocated = true, .branch_tables = true};
+    if (ok) {
+        for (u32 i = 0; i < plan->section_count; ++i) {
+            const RpxSection* section = &rpx->module.sections[plan->sections[i].source];
+            const DrDiscoveryRange range = {section->address, section->size & ~3u, section->data};
+            if (rpx_section_is_code(section))
+                text[input.text_count++] = range;
+            else if (range.bytes && range.size && plan->sections[i].region == RPX_REGION_DATA)
+                data[input.data_count++] = range;
+        }
+        entries[input.entry_count++] = plan->entry;
+        for (u32 i = 0; i < plan->export_count; ++i)
+            if (!plan->exports[i].data)
+                entries[input.entry_count++] = plan->exports[i].original;
+        for (u32 i = 0; i < plan->relocation_count; ++i) {
+            const RpxPlanRelocation* r = &plan->relocations[i];
+            if (r->import < 0 && r->kind != RPX_R_REL24 && r->kind < RPX_R_REL16_HA && r->symbol_section >= 0)
+                pointers[input.pointer_count++] = (DrDiscoveryPointer){
+                    plan->sections[r->section].original + r->offset, r->symbol_value + (u32)r->addend};
+        }
+        for (u32 i = 0; i < plan->word_count; ++i) {
+            const RpxPlanRelocation* r = &plan->relocations[plan->words[i].relocation];
+            if (r->kind == RPX_R_REL24 && r->import < 0 && r->symbol_section < 0)
+                loaded[input.loaded_count++] = plan->words[i].address;
+        }
+        ok = dr_discover_image_functions(&input, &rpx->symbols, stats);
+    }
+    free(text);
+    free(data);
+    free(entries);
+    free(pointers);
+    free(loaded);
+    return ok;
+}
+
+static int compare_address(const void* a, const void* b) {
+    const u32 x = *(const u32*)a, y = *(const u32*)b;
+    return x < y ? -1 : x > y;
+}
+
+static bool collect_targets(Rpx* rpx) {
+    size_t capacity = 1;
+    for (size_t i = 0; i < rpx->symbols.count; ++i)
+        if (rpx->symbols.entries[i].kind == DR_NATIVE_JUMP_TABLE || rpx->symbols.entries[i].kind == DR_NATIVE_BRANCH_TABLE)
+            capacity += rpx->symbols.entries[i].size / 4u;
+    rpx->targets = malloc(capacity * sizeof(*rpx->targets));
+    if (!rpx->targets)
+        return false;
+    size_t count = 0;
+    for (size_t i = 0; i < rpx->symbols.count; ++i) {
+        const DrNativeSymbol* s = &rpx->symbols.entries[i];
+        const bool branches = s->kind == DR_NATIVE_BRANCH_TABLE;
+        if (s->kind != DR_NATIVE_JUMP_TABLE && !branches)
+            continue;
+        const u8* words = image_bytes(&rpx->module, s->address, s->size);
+        if (!words)
+            return false;
+        for (u32 offset = 0; offset < s->size; offset += 4u)
+            rpx->targets[count++] = branches ? s->address + offset : read_be32(words + offset);
+    }
+    qsort(rpx->targets, count, sizeof(*rpx->targets), compare_address);
+    for (size_t i = 0; i < count; ++i)
+        if (!rpx->target_count || rpx->targets[i] != rpx->targets[rpx->target_count-1u])
+            rpx->targets[rpx->target_count++] = rpx->targets[i];
+    return true;
+}
+
+static bool collect_fields(Rpx* rpx) {
+    const RpxPlan* plan = &rpx->plan;
+    rpx->fields = calloc(plan->word_count + 1u, sizeof(*rpx->fields));
+    if (!rpx->fields)
+        return false;
+    for (u32 i = 0; i < plan->word_count; ++i) {
+        const RpxPlanWord* word = &plan->words[i];
+        const RpxPlanRelocation* r = &plan->relocations[word->relocation];
+        DrNativeRelocation* field = &rpx->fields[rpx->field_count];
+        if (word->kind == RPX_R_REL24) {
+            /* A branch inside the module moves with it. */
+            if (r->import >= 0) {
+                *field = (DrNativeRelocation){word->address, (u32)r->import, DR_NATIVE_IMPORT24, NULL};
+                ++rpx->field_count;
+            } else if (r->symbol_section < 0) {
+                *field = (DrNativeRelocation){word->address, 0, DR_NATIVE_LOADED24, NULL};
+                ++rpx->field_count;
+            }
+        } else if (rpx->relocatable || r->import >= 0) {
+            *field = (DrNativeRelocation){word->address, (u32)rpx->operand_count++, (u8)word->kind, NULL};
+            ++rpx->field_count;
+        }
+    }
+    return true;
+}
+
+static void write_string(FILE* out, const char* text) {
+    fputc('"', out);
+    for (; *text; ++text) {
+        const unsigned char c = (unsigned char)*text;
+        if (c < 32 || c > 126 || c == '"' || c == '\\' || c == '?')
+            fprintf(out, "\\%03o", c);
+        else
+            fputc(c, out);
+    }
+    fputc('"', out);
+}
+
+static void write_header(FILE* out, const Rpx* rpx) {
+    const char* s = rpx->suffix;
+    fputs("/* Generated from an original module. */\n#pragma once\n", out);
+    if (rpx->relocatable)
+        fprintf(out, "#include \"common/types.h\"\nextern u32 dr_native_bias%s;\n"
+                     "#define DR_NATIVE_GUEST_PC(pc) ((u32)(pc)+dr_native_bias%s)\n"
+                     "#define DR_NATIVE_CANONICAL_PC(pc) ((u32)(pc)-dr_native_bias%s)\n", s, s, s);
+    fprintf(out, "#include \"backend/native_function_flat_fp.h\"\n"
+                 "extern u8 dr_native_gates%s[];\nextern DrNativeImport dr_native_imports%s[];\n"
+                 "extern u32 dr_native_operands%s[];\nextern const DrNativeModule dr_native_module%s;\n"
+                 "#define DR_NATIVE_GATE(i) dr_native_gates%s[i]\n#define DR_NATIVE_IMPORT(i) dr_native_imports%s[i]\n"
+                 "#define DR_NATIVE_OPERAND(i) dr_native_operands%s[i]\n", s, s, s, s, s, s, s);
+}
+
+static size_t lower_field(const Rpx* rpx, u32 address) {
+    size_t first = 0, end = rpx->field_count;
+    while (first < end) {
+        const size_t middle = first + (end - first) / 2u;
+        if (rpx->fields[middle].address < address)
+            first = middle + 1u;
+        else
+            end = middle;
+    }
+    return first;
+}
+
+static size_t lower_target(const Rpx* rpx, u32 address) {
+    size_t first = 0, end = rpx->target_count;
+    while (first < end) {
+        const size_t middle = first + (end - first) / 2u;
+        if (rpx->targets[middle] < address)
+            first = middle + 1u;
+        else
+            end = middle;
+    }
+    return first;
+}
+
+static bool emit_functions(const Rpx* rpx, const char* directory, FILE* manifest, FILE* catalog,
+                           size_t* functions, unsigned* shards) {
+    FILE* shard = NULL;
+    u32 words = 0;
+    bool ok = true;
+    for (size_t i = 0; i < rpx->symbols.count && ok; ++i) {
+        const DrNativeSymbol* s = &rpx->symbols.entries[i];
+        if (s->kind != DR_NATIVE_FUNCTION)
+            continue;
+        if (!shard || words >= SHARD_WORDS) {
+            char name[32];
+            snprintf(name, sizeof(name), "native_%04u.c", (*shards)++);
+            if (shard && fclose(shard)) {
+                shard = NULL;
+                return false;
+            }
+            if (!(shard = dr_native_open_output(directory, name)))
+                return false;
+            fprintf(manifest, "    \"${CMAKE_CURRENT_LIST_DIR}/%s\"\n", name);
+            fputs("#include \"native_module.h\"\n\n", shard);
+            words = 0;
+        }
+        fprintf(catalog, "extern void dr_native_%08X%s(DrNativeCpu*, u8*);\n"
+                         "extern const DrNativeContinuations dr_native_continuations_%08X%s;\n",
+                s->address, rpx->suffix, s->address, rpx->suffix);
+        const size_t field = lower_field(rpx, s->address), target = lower_target(rpx, s->address);
+        const DrNativeEmission emission = {
+            .local_targets = rpx->targets + target,
+            .target_count = lower_target(rpx, s->address + s->size) - target,
+            .relocations = rpx->fields + field,
+            .relocation_count = lower_field(rpx, s->address + s->size) - field,
+            .flat = true, .index = *functions, .symbol_suffix = rpx->suffix,
+        };
+        const u8* code = image_bytes(&rpx->module, s->address, s->size);
+        ok = code && dr_emit_native_function_bytes(shard, &rpx->symbols, s, code, &emission);
+        if (!ok)
+            fprintf(stderr, "cannot emit native function %08X\n", s->address);
+        words += s->size / 4u;
+        ++*functions;
+    }
+    return !(shard && fclose(shard)) && ok;
+}
+
+static void write_catalog(FILE* out, const Rpx* rpx, size_t functions) {
+    const RpxPlan* plan = &rpx->plan;
+    const char* s = rpx->suffix;
+    fputs("\nstatic const DrNativeEntry entries[] = {\n", out);
+    for (size_t i = 0; i < rpx->symbols.count; ++i) {
+        const DrNativeSymbol* f = &rpx->symbols.entries[i];
+        if (f->kind == DR_NATIVE_FUNCTION)
+            fprintf(out, "    {0x%08Xu, dr_native_%08X%s, %uu, 0x%016llXull, &dr_native_continuations_%08X%s},\n",
+                    f->address, f->address, s, f->size,
+                    (unsigned long long)digest(image_bytes(&rpx->module, f->address, f->size), f->size), f->address, s);
+    }
+    fprintf(out, "};\nu8 dr_native_gates%s[%zu];\nstatic const DrNativeImportName import_names[] = {\n", s, functions + 1u);
+    for (u32 i = 0; i < plan->import_count; ++i) {
+        fputs("    {", out);
+        write_string(out, plan->imports[i].library);
+        fputs(", ", out);
+        write_string(out, plan->imports[i].name);
+        fprintf(out, ", %d},\n", plan->imports[i].data);
+    }
+    /* An unbound import hands its thunk address to the base loop. */
+    fprintf(out, "    {0}\n};\nDrNativeImport dr_native_imports%s[] = {\n", s);
+    for (u32 i = 0; i < plan->import_count; ++i) {
+        u32 address = 0;
+        for (u32 t = 0; t < plan->thunk_count && !address; ++t)
+            if (plan->thunks[t].import == i)
+                address = plan->thunks[t].original;
+        fprintf(out, "    {dr_native_leave, 0x%08Xu},\n", address);
+    }
+    fputs("    {0}\n};\nstatic const DrNativeExport exports[] = {\n", out);
+    for (u32 i = 0; i < plan->export_count; ++i) {
+        fputs("    {", out);
+        write_string(out, plan->exports[i].name);
+        fprintf(out, ", 0x%08Xu, %d},\n", plan->exports[i].original, plan->exports[i].data);
+    }
+    fputs("    {0}\n};\nstatic const DrNativeOperand operand_sites[] = {\n", out);
+    for (u32 i = 0, n = 0; i < plan->word_count; ++i) {
+        const RpxPlanRelocation* r = &plan->relocations[plan->words[i].relocation];
+        if (plan->words[i].kind == RPX_R_REL24 || (!rpx->relocatable && r->import < 0))
+            continue;
+        const u32 target = (r->import >= 0 ? 0u : r->symbol_value) + (u32)r->addend;
+        const s32 origin = r->import >= 0 ? r->import : r->symbol_section < 0 ? -2 : -1; /* DR_NATIVE_OPERAND_ABSOLUTE */
+        fprintf(out, "    {0x%08Xu, %uu, %d, 0x%08Xu}, /* %u */\n", plan->words[i].address, plan->words[i].kind,
+                origin, target, n++);
+    }
+    fprintf(out, "    {0}\n};\nu32 dr_native_operands%s[%zu];\n", s, rpx->operand_count + 1u);
+    if (rpx->relocatable)
+        fprintf(out, "u32 dr_native_bias%s;\n", s);
+    fprintf(out, "const DrNativeModule dr_native_module%s = {\n    ", s);
+    write_string(out, rpx->name);
+    fprintf(out, ", DR_NATIVE_FLAT_ABI_VERSION, 0x%08Xu,\n    entries, %zu, dr_native_gates%s,\n"
+                 "    import_names, dr_native_imports%s, %u,\n    exports, %u,\n"
+                 "    operand_sites, dr_native_operands%s, %zu,\n    ",
+            plan->entry, functions, s, s, plan->import_count, plan->export_count, s, rpx->operand_count);
+    if (rpx->relocatable)
+        fprintf(out, "&dr_native_bias%s\n};\n", s);
+    else
+        fputs("NULL\n};\n", out);
+}
+
+static bool emit_module(const Rpx* rpx, const char* directory, size_t* functions, unsigned* shards) {
+    FILE* header = dr_native_open_output(directory, "native_module.h");
+    FILE* manifest = header ? dr_native_open_output(directory, "native_sources.cmake") : NULL;
+    FILE* catalog = manifest ? dr_native_open_output(directory, "native_catalog.c") : NULL;
+    bool ok = catalog != NULL;
+    if (ok) {
+        write_header(header, rpx);
+        fputs("set(DR_NATIVE_SOURCES\n    \"${CMAKE_CURRENT_LIST_DIR}/native_catalog.c\"\n", manifest);
+        fputs("#include \"native_module.h\"\n\n", catalog);
+        ok = emit_functions(rpx, directory, manifest, catalog, functions, shards);
+    }
+    if (ok) {
+        write_catalog(catalog, rpx, *functions);
+        fputs(")\nset(DR_NATIVE_FLAT_ABI 1)\n", manifest);
+    }
+    FILE* files[] = {header, manifest, catalog};
+    for (unsigned i = 0; i < 3; ++i) {
+        if (files[i] && ferror(files[i]))
+            ok = false;
+        if (files[i] && fclose(files[i]))
+            ok = false;
+    }
+    return ok;
+}
+
+int dr_native_function_rpx_main(int argc, char** argv) {
+    Rpx rpx = {0};
+    if (argc == 6 && !strcmp(argv[5], "--relocatable"))
+        rpx.relocatable = true;
+    else if (argc != 5) {
+        fprintf(stderr, "usage: %s function-native-rpx MODULE NAME OUTPUT_DIRECTORY [--relocatable]\n", argv[0]);
+        return 1;
+    }
+    rpx.name = argv[3];
+    if (!*rpx.name || strlen(rpx.name) > 63) {
+        fprintf(stderr, "invalid native module name\n");
+        return 1;
+    }
+    rpx.suffix[0] = '_';
+    for (size_t i = 0; rpx.name[i]; ++i)
+        rpx.suffix[i+1] = isalnum((unsigned char)rpx.name[i]) ? rpx.name[i] : '_';
+    /* Espresso work is counted in instructions. */
+    dr_ppc_set_unit_cycles(true);
+    DrDiscoveryStats stats = {0};
+    size_t functions = 0;
+    unsigned shards = 0;
+    const bool ok = rpx_module_load(&rpx.module, argv[2]) && rpx_plan_create(&rpx.plan, &rpx.module) &&
+                    discover(&rpx, &stats) && collect_targets(&rpx) && collect_fields(&rpx) &&
+                    make_dir_tree(argv[4]) && emit_module(&rpx, argv[4], &functions, &shards);
+    if (ok)
+        printf("%s: %zu functions in %u sources, %zu jump tables, %zu branch tables, %zu switch targets, "
+               "%u imports, %zu operands; %u of %u text bytes covered\n",
+               rpx.name, functions, shards, stats.jump_tables, stats.branch_tables, rpx.target_count,
+               rpx.plan.import_count, rpx.operand_count, stats.covered_bytes, stats.text_bytes);
+    dr_ppc_set_unit_cycles(false);
+    free(rpx.targets);
+    free(rpx.fields);
+    dr_native_symbols_free(&rpx.symbols);
+    rpx_plan_free(&rpx.plan);
+    rpx_module_free(&rpx.module);
+    return ok ? 0 : 1;
+}

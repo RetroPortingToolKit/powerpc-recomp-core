@@ -19,6 +19,11 @@ void emit_header_for_cpu(FILE* out, DolRecompCPU cpu);
 /* A relocation build emits native instruction semantics with live linked
  * operands and a per-section PC bias. No instruction interpreter is used. */
 int emit_load_relocation_words(const char* path);
+/* Off by default. When on, a taken forward branch inside a chunk returns to
+ * the dispatcher once the deadline has passed, as calls and backward branches
+ * always do. A consumer can then regain control at every taken branch by
+ * passing an expired deadline. Set before any function is emitted. */
+void emit_set_forward_branch_yield(int enabled);
 
 // emit a single recompiled function as C code
 void emit_function(FILE* out, const PPCInst* insts, u32 count, u32 func_addr);

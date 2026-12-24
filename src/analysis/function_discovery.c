@@ -20,11 +20,7 @@
 #define TABLE_SEARCH_WORDS 32
 #define MAX_TABLE_ENTRIES 1024
 
-typedef struct {
-    u32 address;
-    u32 size;
-    const u8* bytes;
-} Range;
+typedef DrDiscoveryRange Range;
 
 typedef struct {
     u32 address;
@@ -43,10 +39,16 @@ typedef struct {
 } U32List;
 
 typedef struct {
-    Range text[DOL_NUM_TEXT];
+    const Range* text;
     size_t text_count;
-    Range data[DOL_NUM_DATA];
+    const Range* data;
     size_t data_count;
+    const DrDiscoveryPointer* pointers;
+    size_t pointer_count;
+    const u32* loaded;
+    size_t loaded_count;
+    bool relocated;
+    bool branch_forms; /* Green Hills code: addic also forms addresses */
     u32 text_words;
     /* Per text word: boundary origin bits, coverage stamp. */
     u8* origin;
@@ -54,6 +56,8 @@ typedef struct {
     u32* extent; /* size for a boundary that starts a function, else 0 */
     Table* tables;
     size_t table_count, table_capacity;
+    Table* branch_tables; /* by address */
+    size_t branch_table_count, branch_table_capacity;
     Helper helpers[4 * 4];
     size_t helper_count;
     U32List work;
@@ -121,6 +125,33 @@ static bool read_word(const Image* image, u32 address, u32* value) {
     return true;
 }
 
+static bool set_by_loader(const Image* image, u32 address) {
+    size_t first = 0, end = image->loaded_count;
+    while (first < end) {
+        const size_t middle = first + (end - first) / 2u;
+        if (image->loaded[middle] < address)
+            first = middle + 1u;
+        else
+            end = middle;
+    }
+    return first < image->loaded_count && image->loaded[first] == address;
+}
+
+/* rA is the destination of the immediate logic and rotate forms, and of the
+ * register forms of logic, shift, extend and count. */
+static bool writes_ra(u32 raw) {
+    const u32 primary = raw >> 26, extended = raw >> 1 & 0x3ffu;
+    if (primary != 31u)
+        return primary >= 20u && primary <= 29u;
+    switch (extended) {
+    case 24: case 26: case 28: case 60: case 124: case 284: case 316: case 412: case 444: case 476:
+    case 536: case 792: case 824: case 922: case 954:
+        return true;
+    default:
+        return false;
+    }
+}
+
 static bool is_terminator(u32 raw) {
     if (raw == 0x4E800020u || raw == 0x4E800420u || raw == 0x4C000064u)
         return true; /* blr, bctr, rfi */
@@ -145,6 +176,19 @@ static bool entry_shape(const Image* image, u32 address) {
         return true;
     u32 previous;
     return read_word(image, address - 4u, &previous) && (previous == 0 || is_terminator(previous));
+}
+
+/* Green Hills restores registers through r11 in shared runs, entered by a
+ * tail branch at the first register a function saved. */
+static bool restores_from_r11(u32 raw) {
+    const u32 primary = raw >> 26;
+    return (primary == 32u || primary == 48u || primary == 50u) && (raw >> 16 & 31u) == 11u && (raw & 0x8000u);
+}
+static bool restore_entry(const Image* image, u32 address) {
+    u32 raw, previous;
+    return image->branch_forms && find_range(image->text, image->text_count, address) &&
+           read_word(image, address, &raw) && read_word(image, address - 4u, &previous) &&
+           restores_from_r11(previous) && (restores_from_r11(raw) || raw == 0x800B0004u);
 }
 
 static bool is_prologue(u32 raw) {
@@ -260,6 +304,12 @@ static bool constant_before(const Image* image, u32 first, u32 at, u8 reg, u32* 
             return false;
         const PPCInst in = ppc_decode(raw, a);
         u32 base = 0;
+        if (image->branch_forms && in.op == PPC_OP_ADDIC && in.rD == reg) {
+            if (!constant_before(image, first, a, in.rA, &base, depth + 1))
+                return false;
+            *value = base + (u32)(s32)in.simm;
+            return true;
+        }
         if (in.op == PPC_OP_ADDI && in.rD == reg) {
             if (in.rA && !constant_before(image, first, a, in.rA, &base, depth + 1))
                 return false;
@@ -279,6 +329,11 @@ static bool constant_before(const Image* image, u32 first, u32 at, u8 reg, u32* 
             return true;
         }
         /* Any other instruction naming reg as its destination ends the search. */
+        if (image->branch_forms && writes_ra(raw)) {
+            if (in.rA == reg)
+                return false;
+            continue;
+        }
         if (in.rD == reg && in.op != PPC_OP_STW && in.op != PPC_OP_STWU && in.op != PPC_OP_CMPI &&
             in.op != PPC_OP_CMPLI && in.op != PPC_OP_B && in.op != PPC_OP_BC && in.op != PPC_OP_STFD)
             return false;
@@ -372,6 +427,94 @@ static bool recover_table(Image* image, u32 first, u32 limit, u32 bctr, bool pro
     return true;
 }
 
+/* Green Hills switches: `cmplwi rI,N; bgt; slwi rJ,rI,2; addis/addi table;
+ * mtctr; bctr; b case0; b case1; ...`, or `lis rT; slwi rJ,rI,2; addic rT;
+ * add rT,rJ,rT; mtctr; bctr; ...`. The formed address has to be the word
+ * behind the bctr, so the pattern proves itself without a function start. */
+static u32 branch_table_size(const Image* image, const Range* text, u32 bctr) {
+    const u32 table = bctr + 4u;
+    const u32 first = bctr - text->address > TABLE_SEARCH_WORDS * 4u ? bctr - TABLE_SEARCH_WORDS * 4u : text->address;
+    u32 formed = 0, at = bctr, count = 0;
+    u8 reg = 0;
+    bool moved = false, scaled = false;
+    while (at > first && !scaled) {
+        at -= 4u;
+        u32 raw, part;
+        if (!read_word(image, at, &raw))
+            return 0;
+        const PPCInst in = ppc_decode(raw, at);
+        if (!moved) {
+            if (is_terminator(raw) || (in.op == PPC_OP_B && in.lk))
+                return 0;
+            if (in.op == PPC_OP_MTSPR && in.spr == 9u) {
+                reg = in.rS;
+                moved = true;
+            }
+        } else if (((in.op == PPC_OP_ADDI && in.rA) || in.op == PPC_OP_ADDIC) && in.rD == reg) {
+            formed += (u32)(s32)in.simm;
+            reg = in.rA;
+        } else if (in.op == PPC_OP_ADDIS && in.rD == reg && in.rA) {
+            formed += (u32)(u16)in.simm << 16;
+            reg = in.rA;
+        } else if (in.op == PPC_OP_ADD && in.rD == reg) {
+            if (constant_before(image, first, at, in.rA, &part, 0))
+                reg = in.rB;
+            else if (constant_before(image, first, at, in.rB, &part, 0))
+                reg = in.rA;
+            else
+                return 0;
+            formed += part;
+        } else if (in.op == PPC_OP_RLWINM && in.rA == reg) {
+            if (in.sh != 2 || in.mb || in.me != 29)
+                return 0;
+            reg = in.rS;
+            scaled = true;
+        } else if (is_terminator(raw)) {
+            return 0;
+        }
+    }
+    if (!scaled || formed != table)
+        return 0;
+    PPCInst compare;
+    u32 where, raw;
+    const u32 bound = writer_before(image, first, at, PPC_OP_CMPLI, reg, &compare, &where)
+                          ? (u32)compare.uimm + 1u : MAX_TABLE_ENTRIES;
+    while (count < bound && count < MAX_TABLE_ENTRIES && read_word(image, table + count * 4u, &raw) &&
+           (raw >> 26) == 18u && !(raw & 3u))
+        ++count;
+    return count;
+}
+
+static bool find_branch_tables(Image* image) {
+    for (size_t t = 0; t < image->text_count; ++t) {
+        const Range* r = &image->text[t];
+        for (u32 off = 4u; off < r->size; off += 4u) {
+            if (be32(r->bytes + off) != 0x4E800420u)
+                continue;
+            const u32 count = branch_table_size(image, r, r->address + off);
+            if (!count)
+                continue;
+            if (image->branch_table_count == image->branch_table_capacity) {
+                const size_t next = image->branch_table_capacity ? image->branch_table_capacity * 2 : 64;
+                Table* tables = realloc(image->branch_tables, next * sizeof(*tables));
+                if (!tables)
+                    return false;
+                image->branch_tables = tables;
+                image->branch_table_capacity = next;
+            }
+            image->branch_tables[image->branch_table_count++] = (Table){r->address + off + 4u, count};
+        }
+    }
+    return true;
+}
+
+static const Table* branch_table_containing(const Image* image, u32 address) {
+    for (size_t i = 0; i < image->branch_table_count; ++i)
+        if (address - image->branch_tables[i].address < image->branch_tables[i].count * 4u)
+            return &image->branch_tables[i];
+    return NULL;
+}
+
 /* --- extents ---------------------------------------------------------- */
 
 /* Walks the function at start up to limit; returns its size (0 if its first
@@ -401,9 +544,11 @@ static u32 walk(Image* image, u32 start, u32 limit, u32 mark, bool* changed) {
         case PPC_OP_B:
             if (in.lk) {
                 push(&image->work, a + 4u);
+            } else if (set_by_loader(image, a)) {
+                break;
             } else if (in.branch_target >= start && in.branch_target < limit) {
                 push(&image->work, in.branch_target);
-            } else if (entry_shape(image, in.branch_target) &&
+            } else if ((entry_shape(image, in.branch_target) || restore_entry(image, in.branch_target)) &&
                        add_boundary(image, in.branch_target, ORIGIN_TAIL)) {
                 *changed = true;
             }
@@ -421,8 +566,13 @@ static u32 walk(Image* image, u32 start, u32 limit, u32 mark, bool* changed) {
         case PPC_OP_BCCTR:
             if (in.lk || !always)
                 push(&image->work, a + 4u);
-            else
-                recover_table(image, start, limit, a, false);
+            else {
+                const Table* branches = branch_table_containing(image, a + 4u);
+                for (u32 i = 0; branches && i < branches->count; ++i)
+                    push(&image->work, branches->address + i * 4u);
+                if (!branches)
+                    recover_table(image, start, limit, a, false);
+            }
             break;
         case PPC_OP_RFI:
             break;
@@ -486,7 +636,7 @@ static void seed_calls_and_prologues(Image* image) {
             const u32 raw = be32(r->bytes + off);
             if ((raw >> 26) == 18u && (raw & 1u)) {
                 const PPCInst in = ppc_decode(raw, a);
-                if (in.branch_target != a + 4u)
+                if (in.branch_target != a + 4u && !set_by_loader(image, a))
                     add_boundary(image, in.branch_target, ORIGIN_CALL);
             }
             if (is_prologue(raw) && entry_shape(image, a))
@@ -520,7 +670,16 @@ static void probe_uncovered_switches(Image* image, const u8* covered) {
 /* Code addresses stored in data, outside every known function body. */
 static bool seed_pointers(Image* image, const u8* covered) {
     bool changed = false;
-    for (size_t d = 0; d < image->data_count; ++d) {
+    for (size_t i = 0; i < image->pointer_count; ++i) {
+        const DrDiscoveryPointer* p = &image->pointers[i];
+        const u32 index = text_index(image, p->target);
+        if (index == UINT32_MAX || covered[index] || in_table(image, p->site) ||
+            branch_table_containing(image, p->target))
+            continue;
+        if (entry_shape(image, p->target) && add_boundary(image, p->target, ORIGIN_POINTER))
+            changed = true;
+    }
+    for (size_t d = 0; !image->relocated && d < image->data_count; ++d) {
         const Range* r = &image->data[d];
         for (u32 off = 0; off + 4u <= r->size; off += 4u) {
             const u32 value = be32(r->bytes + off);
@@ -583,21 +742,33 @@ static bool append(DrNativeSymbols* out, size_t* capacity, DrNativeSymbol symbol
 }
 
 bool dr_discover_functions(const DOLFile* dol, DrNativeSymbols* result, DrDiscoveryStats* stats) {
-    *result = (DrNativeSymbols){0};
-    DrDiscoveryStats local = {0};
-    Image image = {0};
+    Range text[DOL_NUM_TEXT], data[DOL_NUM_DATA];
+    DrDiscoveryInput input = {.text = text, .data = data, .entries = &dol->header.entry_point, .entry_count = 1};
     for (int i = 0; i < DOL_NUM_TEXT; ++i) {
         const u8* bytes = dol_get_text_section(dol, i);
         const u32 size = dol->header.text_sizes[i] & ~3u;
         if (bytes && size)
-            image.text[image.text_count++] = (Range){dol->header.text_addresses[i], size, bytes};
+            text[input.text_count++] = (Range){dol->header.text_addresses[i], size, bytes};
     }
     for (int i = 0; i < DOL_NUM_DATA; ++i) {
         const u8* bytes = dol_get_data_section(dol, i);
         const u32 size = dol->header.data_sizes[i] & ~3u;
         if (bytes && size)
-            image.data[image.data_count++] = (Range){dol->header.data_addresses[i], size, bytes};
+            data[input.data_count++] = (Range){dol->header.data_addresses[i], size, bytes};
     }
+    return dr_discover_image_functions(&input, result, stats);
+}
+
+bool dr_discover_image_functions(const DrDiscoveryInput* input, DrNativeSymbols* result, DrDiscoveryStats* stats) {
+    *result = (DrNativeSymbols){0};
+    DrDiscoveryStats local = {0};
+    Image image = {
+        .text = input->text, .text_count = input->text_count,
+        .data = input->data, .data_count = input->data_count,
+        .pointers = input->pointers, .pointer_count = input->pointer_count,
+        .loaded = input->loaded, .loaded_count = input->loaded_count,
+        .relocated = input->relocated, .branch_forms = input->branch_tables,
+    };
     for (size_t i = 0; i < image.text_count; ++i)
         image.text_words += image.text[i].size / 4u;
     if (!image.text_words)
@@ -606,7 +777,8 @@ bool dr_discover_functions(const DOLFile* dol, DrNativeSymbols* result, DrDiscov
     image.stamp = calloc(image.text_words, sizeof(*image.stamp));
     image.extent = calloc(image.text_words, sizeof(*image.extent));
     u8* covered = calloc(image.text_words, 1);
-    bool ok = image.origin && image.stamp && image.extent && covered;
+    bool ok = image.origin && image.stamp && image.extent && covered &&
+              (!input->branch_tables || find_branch_tables(&image));
     size_t capacity = 0;
     if (!ok)
         goto done;
@@ -617,7 +789,8 @@ bool dr_discover_functions(const DOLFile* dol, DrNativeSymbols* result, DrDiscov
     for (size_t i = 0; i < image.text_count; ++i)
         if (entry_shape(&image, image.text[i].address))
             add_boundary(&image, image.text[i].address, ORIGIN_ENTRY);
-    add_boundary(&image, dol->header.entry_point, ORIGIN_ENTRY);
+    for (size_t i = 0; i < input->entry_count; ++i)
+        add_boundary(&image, input->entries[i], ORIGIN_ENTRY);
     seed_calls_and_prologues(&image);
 
     /* Strong boundaries settle first, so a data word that points into a
@@ -677,6 +850,11 @@ bool dr_discover_functions(const DOLFile* dol, DrNativeSymbols* result, DrDiscov
                                                          DR_NATIVE_JUMP_TABLE, 0});
         ++local.jump_tables;
     }
+    for (size_t i = 0; i < image.branch_table_count && ok; ++i) {
+        ok = append(result, &capacity, (DrNativeSymbol){image.branch_tables[i].address, image.branch_tables[i].count * 4u,
+                                                         DR_NATIVE_BRANCH_TABLE, 0});
+        ++local.branch_tables;
+    }
     if (ok) {
         qsort(result->entries, result->count, sizeof(*result->entries), symbol_order);
         mark_coverage(&image, covered);
@@ -690,6 +868,7 @@ done:
     free(image.stamp);
     free(image.extent);
     free(image.tables);
+    free(image.branch_tables);
     free(image.work.items);
     free(covered);
     if (!ok)
@@ -713,7 +892,9 @@ bool dr_write_discovered_symbols(FILE* out, const DrNativeSymbols* symbols) {
     for (size_t i = 0; i < symbols->count; ++i) {
         const DrNativeSymbol* s = &symbols->entries[i];
         int written;
-        if (s->kind == DR_NATIVE_FUNCTION) {
+        if (s->kind == DR_NATIVE_BRANCH_TABLE) {
+            continue; /* code of its function; dtk has no such symbol */
+        } else if (s->kind == DR_NATIVE_FUNCTION) {
             written = fprintf(out, "fn_%08X = .text:0x%08X; // type:function size:0x%X scope:global align:4\n",
                               s->address, s->address, s->size);
         } else if (s->kind == DR_NATIVE_JUMP_TABLE || s->kind == DR_NATIVE_POTENTIAL_JUMP_TABLE) {

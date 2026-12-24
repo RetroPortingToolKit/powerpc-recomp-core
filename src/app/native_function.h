@@ -6,6 +6,7 @@
 
 int dr_native_function_main(int argc, char** argv);
 int dr_native_function_rel_main(int argc,char** argv);
+int dr_native_function_rpx_main(int argc, char** argv);
 FILE* dr_native_open_output(const char* directory,const char* name);
 /* --no-instruction-state omits ABI 4 per-instruction continuation state. */
 extern bool dr_native_lean_bodies;

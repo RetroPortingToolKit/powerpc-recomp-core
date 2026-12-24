@@ -1,0 +1,241 @@
+/* SPDX-License-Identifier: MIT */
+/* The link reader and planner: a valid synthetic module field by field, then
+ * inputs that have to be refused. Given a path alone, writes the fixture. */
+#include "rpx_fixture.h"
+#include "analysis/function_discovery.h"
+#include "frontend/container/rpx_module.h"
+#ifdef DOLRECOMP_HAVE_ZLIB
+#include <zlib.h>
+#endif
+
+#define CHECK(x) do { if (!(x)) { fprintf(stderr, "line %d: %s\n", __LINE__, #x); return 1; } } while (0)
+
+static bool plans(const char* path, const u8* bytes, size_t size) {
+    RpxModule module;
+    RpxPlan plan;
+    if (!fx_write(path, bytes, size) || !rpx_module_load(&module, path))
+        return false;
+    const bool ok = rpx_plan_create(&plan, &module);
+    if (ok)
+        rpx_plan_free(&plan);
+    rpx_module_free(&module);
+    return ok;
+}
+
+static bool refuses_word(const char* path, const Fx* f, size_t at, u32 value) {
+    u8* copy = malloc(f->file_size);
+    if (!copy)
+        abort();
+    memcpy(copy, f->file, f->file_size);
+    write_be32(copy + at, value);
+    const bool refused = !plans(path, copy, f->file_size);
+    free(copy);
+    return refused;
+}
+
+static int check_plan(const Fx* f, const RpxModule* module, const RpxPlan* plan) {
+    CHECK(plan->entry == f->main);
+    CHECK(plan->section_count == 8);
+    CHECK(plan->range_count == 1 && plan->ranges[0].first == FX_TEXT && plan->ranges[0].end == FX_TEXT + f->word_count * 4u);
+    /* The code region includes the unbacked thunk. */
+    CHECK(plan->regions[RPX_REGION_CODE].original == FX_TEXT && plan->regions[RPX_REGION_CODE].size == f->thunk + 4u - FX_TEXT);
+    CHECK(plan->regions[RPX_REGION_DATA].original == FX_RODATA &&
+          plan->regions[RPX_REGION_DATA].size == FX_DATA + 0x140u - FX_RODATA);
+    CHECK(plan->regions[RPX_REGION_LOADER].original == 0xc0000000u);
+    CHECK(plan->sections[3].initialized == 0 && plan->sections[3].size == 0x40u);
+    CHECK(plan->import_count == 2);
+    CHECK(!strcmp(plan->imports[0].library, "testlib") && !strcmp(plan->imports[0].name, "host_add") && !plan->imports[0].data);
+    CHECK(!strcmp(plan->imports[1].name, "host_value") && plan->imports[1].data);
+    CHECK(plan->thunk_count == 1 && plan->thunks[0].original == f->thunk && plan->thunks[0].import == 0);
+    CHECK(plan->export_count == 3);
+    CHECK(!strcmp(plan->exports[0].name, "main") && plan->exports[0].original == f->main && !plan->exports[0].data);
+    CHECK(!strcmp(plan->exports[1].name, "loop") && plan->exports[1].original == f->loop);
+    CHECK(!strcmp(plan->exports[2].name, "counter") && plan->exports[2].original == FX_DATA && plan->exports[2].data);
+    CHECK(plan->relocation_count == f->text_reloc_count + f->data_reloc_count);
+    CHECK(plan->word_count == f->text_reloc_count);
+    for (u32 i = 0; i < plan->word_count; ++i) {
+        const RpxPlanRelocation* r = &plan->relocations[plan->words[i].relocation];
+        CHECK(!i || plan->words[i-1].address < plan->words[i].address);
+        CHECK(plan->words[i].kind == r->kind);
+        const bool optional = plan->words[i].address - f->optional < 12u;
+        CHECK((r->import >= 0) == (r->symbol_section < 0 && !optional) && (!optional || (r->symbol_section < 0 && !r->symbol_value)));
+    }
+    CHECK(rpx_module_section_at(module, FX_DATA) == &module->sections[FX_SEC_DATA]);
+    CHECK(!rpx_module_section_at(module, 0x30000000u));
+    return 0;
+}
+
+static int check_discovery(const Fx* f, const RpxModule* module, const RpxPlan* plan) {
+    const RpxSection *code = &module->sections[FX_SEC_TEXT], *constants = &module->sections[FX_SEC_RODATA];
+    const DrDiscoveryRange text = {code->address, code->size, code->data};
+    const DrDiscoveryRange data = {constants->address, constants->size, constants->data};
+    DrDiscoveryPointer pointers[FX_MAX_RELOCS];
+    size_t count = 0;
+    const u32 loaded = f->optional + 8u;
+    for (u32 i = 0; i < plan->relocation_count; ++i)
+        if (plan->relocations[i].import < 0 && plan->relocations[i].symbol_section >= 0 &&
+            plan->relocations[i].kind < RPX_R_REL16_HA)
+            pointers[count++] = (DrDiscoveryPointer){
+                plan->sections[plan->relocations[i].section].original + plan->relocations[i].offset,
+                plan->relocations[i].symbol_value + (u32)plan->relocations[i].addend};
+    const DrDiscoveryInput input = {.text = &text, .text_count = 1, .data = &data, .data_count = 1,
+        .entries = &plan->entry, .entry_count = 1, .pointers = pointers, .pointer_count = count,
+        .loaded = &loaded, .loaded_count = 1,
+        .relocated = true, .branch_tables = true};
+    DrNativeSymbols symbols;
+    DrDiscoveryStats stats;
+    CHECK(dr_discover_image_functions(&input, &symbols, &stats));
+    CHECK(stats.branch_tables == 2 && stats.jump_tables == 1);
+    const DrNativeSymbol* branches = dr_native_symbol_at(&symbols, f->branch_switch + 28u);
+    CHECK(branches && branches->kind == DR_NATIVE_BRANCH_TABLE && branches->size == 12u);
+    branches = dr_native_symbol_at(&symbols, f->carry_switch + 32u);
+    CHECK(branches && branches->kind == DR_NATIVE_BRANCH_TABLE && branches->size == 12u);
+    /* Neither the branches nor the cases became functions of their own. */
+    const DrNativeSymbol* function = dr_native_symbol_at(&symbols, f->branch_switch);
+    CHECK(function && function->kind == DR_NATIVE_FUNCTION && function->size == f->carry_switch - f->branch_switch);
+    function = dr_native_symbol_at(&symbols, f->carry_switch);
+    CHECK(function && function->size == f->table_switch - f->carry_switch);
+    function = dr_native_symbol_at(&symbols, f->table_switch);
+    CHECK(function && function->size == f->loop - f->table_switch);
+    for (u32 i = 0; i < f->case_count; ++i) {
+        function = dr_native_symbol_at(&symbols, FX_CASES + i * 8u);
+        CHECK(function && function->kind == DR_NATIVE_FUNCTION && function->size == 8u);
+    }
+    function = dr_native_symbol_at(&symbols, f->restore);
+    CHECK(function && function->kind == DR_NATIVE_FUNCTION && function->size == 4u);
+    function = dr_native_symbol_at(&symbols, f->restore + 4u);
+    CHECK(function && function->kind == DR_NATIVE_FUNCTION && function->size == 24u);
+    /* The linked word of a branch the loader sets is no call of its own site. */
+    CHECK(!dr_native_symbol_at(&symbols, loaded));
+    function = dr_native_symbol_at(&symbols, f->optional);
+    CHECK(function && function->size == 16u);
+    /* Without the Green Hills form the bctr stays an indirect branch. */
+    DrDiscoveryInput plain = input;
+    plain.branch_tables = false;
+    dr_native_symbols_free(&symbols);
+    CHECK(dr_discover_image_functions(&plain, &symbols, &stats));
+    CHECK(stats.branch_tables == 0);
+    dr_native_symbols_free(&symbols);
+    return 0;
+}
+
+static bool patches(RpxModule* module, const char* text) {
+    static const char* const path = "rpx_module_test.txt";
+    const bool ok = fx_write(path, (const u8*)text, strlen(text)) && rpx_module_patch_code(module, path);
+    remove(path);
+    return ok;
+}
+
+static int check_patches(const Fx* f, RpxModule* module) {
+    const RpxSection* text = &module->sections[FX_SEC_TEXT];
+    const u32 leaf = f->leaf - FX_TEXT;
+    char line[160];
+    /* One bad line refuses the lot. */
+    snprintf(line, sizeof(line), "%08x 38630005 38630006\n%08x 4e800020 60000000\n%08x 0 1\n", f->leaf, f->leaf + 4u, f->loop);
+    CHECK(!patches(module, line) && read_be32(text->data + leaf) == 0x38630005u);
+    snprintf(line, sizeof(line), "%08x 4e800020 60000000\n%08x 38630005 38630006\n", f->leaf + 4u, f->leaf);
+    CHECK(!patches(module, line));
+    snprintf(line, sizeof(line), "%08x 38630005 38630006 7\n", f->leaf);
+    CHECK(!patches(module, line));
+    snprintf(line, sizeof(line), "%08x 0 1\n", FX_DATA);
+    CHECK(!patches(module, line) && read_be32(text->data + leaf) == 0x38630005u);
+    snprintf(line, sizeof(line), "%08x 38630005 38630006\n", f->leaf);
+    CHECK(patches(module, line) && read_be32(text->data + leaf) == 0x38630006u && patches(module, ""));
+    CHECK(!patches(module, line));
+    return 0;
+}
+
+#ifdef DOLRECOMP_HAVE_ZLIB
+/* The same module with its text stored as real modules store it. */
+static int check_compressed(const Fx* f, const char* path) {
+    const u32 offset = read_be32(f->file + fx_header(FX_SEC_TEXT, 4)), size = read_be32(f->file + fx_header(FX_SEC_TEXT, 5));
+    uLongf packed = compressBound(size);
+    u8* file = calloc(1, f->file_size + 4u + packed);
+    CHECK(file);
+    memcpy(file, f->file, f->file_size);
+    write_be32(file + f->file_size, size);
+    CHECK(compress2(file + f->file_size + 4u, &packed, f->file + offset, size, 6) == Z_OK);
+    write_be32(file + fx_header(FX_SEC_TEXT, 2), 6u | 0x08000000u);
+    write_be32(file + fx_header(FX_SEC_TEXT, 4), (u32)f->file_size);
+    write_be32(file + fx_header(FX_SEC_TEXT, 5), 4u + (u32)packed);
+    RpxModule module;
+    CHECK(fx_write(path, file, f->file_size + 4u + packed) && rpx_module_load(&module, path));
+    CHECK(module.sections[FX_SEC_TEXT].size == size && !memcmp(module.sections[FX_SEC_TEXT].data, f->file + offset, size));
+    rpx_module_free(&module);
+    write_be32(file + f->file_size, size + 1u);
+    CHECK(!plans(path, file, f->file_size + 4u + packed));
+    write_be32(file + f->file_size, 0xffffffffu);
+    CHECK(!plans(path, file, f->file_size + 4u + packed));
+    write_be32(file + f->file_size, size);
+    file[f->file_size + 4u + packed / 2u] ^= 0x55u;
+    CHECK(!plans(path, file, f->file_size + 4u + packed));
+    free(file);
+    return 0;
+}
+#endif
+
+int main(int argc, char** argv) {
+    static Fx f;
+    fx_build(&f);
+    CHECK(f.case_count <= FX_MAX_CASES && f.word_count <= FX_MAX_WORDS && f.data_reloc_count <= FX_MAX_RELOCS);
+    if (argc == 2)
+        return !fx_write(argv[1], f.file, f.file_size);
+    const char* path = "rpx_module_test.rpl";
+    RpxModule module;
+    RpxPlan plan;
+    CHECK(fx_write(path, f.file, f.file_size) && rpx_module_load(&module, path) && rpx_plan_create(&plan, &module));
+    CHECK(!check_plan(&f, &module, &plan) && !check_discovery(&f, &module, &plan));
+    CHECK(!check_patches(&f, &module));
+    /* Data may be packed, code may not. */
+    const size_t packed = read_be32(f.file + fx_header(FX_SEC_RELA_RODATA, 4)) + (f.data_reloc_count - 1u) * 12u;
+    CHECK(!refuses_word(path, &f, packed, FX_RODATA + f.rodata_count * 4u - 3u));
+    rpx_plan_free(&plan);
+    rpx_module_free(&module);
+#ifdef DOLRECOMP_HAVE_ZLIB
+    CHECK(!check_compressed(&f, path));
+#endif
+    /* Every truncation of the headers, and some of the contents. */
+    for (size_t size = 0; size < f.file_size; size += size < 700 ? 1 : 997)
+        CHECK(!plans(path, f.file, size));
+    const size_t text_rela = read_be32(f.file + fx_header(FX_SEC_RELA_TEXT, 4));
+    const size_t data_rela = read_be32(f.file + fx_header(FX_SEC_RELA_RODATA, 4));
+    const size_t exports = read_be32(f.file + fx_header(FX_SEC_FEXPORTS, 4));
+    const struct { size_t at; u32 value; } bad[] = {
+        {0, 0x7f454c47u}, {16, 0xfe010008u}, {24, FX_TEXT + 2u}, {24, FX_DATA}, {32, 0xfffffff0u},
+        {48, 0xffff0001u}, {48, (u32)FX_SEC_COUNT << 16 | FX_SEC_COUNT},
+        {fx_header(FX_SEC_TEXT, 0), 0xffffffu}, {fx_header(FX_SEC_TEXT, 3), FX_TEXT + 2u},
+        {fx_header(FX_SEC_TEXT, 3), FX_RODATA}, {fx_header(FX_SEC_TEXT, 4), 0xfffffff0u},
+        {fx_header(FX_SEC_TEXT, 5), 0x7fffffffu}, {fx_header(FX_SEC_BSS, 5), 0x04000000u},
+        {fx_header(FX_SEC_BSS, 3), 0xffffffe0u}, {fx_header(FX_SEC_SYMTAB, 6), 99u},
+        {fx_header(FX_SEC_RELA_TEXT, 6), FX_SEC_STRTAB}, {fx_header(FX_SEC_RELA_TEXT, 7), 99u},
+        {fx_header(FX_SEC_RELA_TEXT, 7), FX_SEC_BSS},
+        {text_rela, 0x03000000u}, {text_rela, FX_TEXT + 1u}, {text_rela, f.main},
+        {text_rela + 4, 99u << 8 | 6u}, {text_rela + 4, FX_SYM_DATA << 8 | 77u}, {text_rela + 4, FX_SYM_ABSENT << 8 | 6u},
+        {text_rela + 4, FX_SYM_DATA << 8 | 10u}, {text_rela + 4, FX_SYM_DATA << 8 | 253u}, {data_rela + 4, FX_SYM_TEXT << 8 | 250u}, {text_rela + 12, FX_TEXT + 0x12u}, {data_rela, FX_RODATA + 4u},
+        {exports, 0xffffffffu}, {exports, 0x10000u}, {exports + 8, FX_DATA}, {exports + 8, f.main + 2u},
+        {exports + 12, 4u}, {exports + 12, 0xffffu}, {exports + 20, 24u},
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); ++i)
+        if (!refuses_word(path, &f, bad[i].at, bad[i].value)) {
+            fprintf(stderr, "malformed input %zu was accepted\n", i);
+            return 1;
+        }
+    /* Random damage may or may not be valid; it must end in an answer. */
+    u8* copy = malloc(f.file_size);
+    CHECK(copy);
+    u32 random = 1;
+    for (int round = 0; round < 400; ++round) {
+        memcpy(copy, f.file, f.file_size);
+        for (int i = 0; i < 4; ++i) {
+            random = random * 1664525u + 1013904223u;
+            copy[(random >> 8) % (round & 1 ? 700u : f.file_size)] ^= (u8)(random >> 3 | 1u);
+        }
+        (void)plans(path, copy, f.file_size);
+    }
+    free(copy);
+    remove(path);
+    free(f.file);
+    fprintf(stderr, "RPX module: plan, discovery, %zu malformed fields and 400 damaged files checked\n",
+            sizeof(bad) / sizeof(*bad));
+    return 0;
+}
