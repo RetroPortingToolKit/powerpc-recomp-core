@@ -483,10 +483,13 @@ static bool plan_relocations(RpxPlan* plan, const RpxModule* module, const s32* 
             return fail("relocation names an undefined symbol", source->address);
         }
         if (kind == RPX_R_REL24) {
-            const u32 raw = read_be32(section->data + offset), value = relocated_value(out);
+            const u32 raw = read_be32(section->data + offset);
             if (raw >> 26 != 18u)
                 return fail("relocation is not a supported instruction field", source->address);
-            if (out->symbol_section >= 0 && !branch_reaches(raw & 2u ? value : value - source->address))
+            /* The field gets a distance, which ba and bla take for an address. */
+            if (raw & 2u)
+                return fail("relative branch relocation is on an absolute branch", source->address);
+            if (out->symbol_section >= 0 && !branch_reaches(relocated_value(out) - source->address))
                 return fail("branch relocation does not reach its target", source->address);
         }
         if (rpx_section_is_code(section)) {
@@ -501,7 +504,7 @@ static bool plan_relocations(RpxPlan* plan, const RpxModule* module, const s32* 
                  * unlinked (to itself) has no thunk to take. */
                 const u32 raw = read_be32(section->data + (word - section->address));
                 const u32 target = word + (((raw & 0x03fffffcu) ^ 0x02000000u) - 0x02000000u);
-                if ((raw & 2u) || source->addend || target < code->original ||
+                if (source->addend || target < code->original ||
                     target - code->original > MAX_REGION - 4u)
                     return fail("import thunk is outside relative code", source->address);
                 if (target == word)
@@ -687,12 +690,8 @@ bool rpx_module_link(RpxModule* module, const RpxPlan* plan) {
         case RPX_R_REL16_LO: write_be16(field, (u16)distance); break;
         case RPX_R_REL16_HI: write_be16(field, (u16)(distance >> 16)); break;
         case RPX_R_REL16_HA: write_be16(field, (u16)((distance + 0x8000u) >> 16)); break;
-        case RPX_R_REL24: {
-            /* The opcode and the AA and LK bits stay. */
-            const u32 raw = read_be32(field);
-            write_be32(field, (raw & ~0x03fffffcu) | ((raw & 2u ? value : distance) & 0x03fffffcu));
-            break;
-        }
+        /* The opcode and the LK bit stay. */
+        case RPX_R_REL24: write_be32(field, (read_be32(field) & ~0x03fffffcu) | (distance & 0x03fffffcu)); break;
         default:
             return fail("relocation kind is unsupported", place->original + r->offset);
         }

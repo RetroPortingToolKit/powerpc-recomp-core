@@ -381,6 +381,11 @@ int main(int argc, char** argv) {
     CHECK(refuses_word(path, &f, call + 8u, f.other - FX_TEXT + 2u));
     CHECK(!refuses_word(path, &f, call + 8u, here + 0x01fffffcu) && refuses_word(path, &f, call + 8u, here + 0x02000000u));
     CHECK(!refuses_word(path, &f, call + 8u, here - 0x02000000u) && refuses_word(path, &f, call + 8u, here - 0x02000004u));
+    /* REL24 stores S+A-P whatever the instruction is. ba and bla (AA set) take
+     * the field for an address; their relocation is R_PPC_ADDR24, S+A. */
+    const size_t text = read_be32(f.file + fx_header(FX_SEC_TEXT, 4));
+    const Edit absolute[] = {{text + here, 0x48000003u}, {call + 8u, 0x100u - FX_TEXT}};
+    CHECK(refuses(path, &f, absolute, 1) && refuses(path, &f, absolute, 2));
     /* The thunk of an import call is a word that the module does not supply:
      * a loader overwrites it. `bl .` (48000001, displacement zero) is what an
      * assembler leaves for the linker and reaches the call itself. The last
