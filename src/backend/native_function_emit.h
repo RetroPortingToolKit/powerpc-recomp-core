@@ -37,9 +37,9 @@ typedef struct {
     /* Omit per-instruction continuation state (ABI 4 bookkeeping). */
     bool lean;
     /* Emit for native_function_flat_abi.h. The caller's file includes
-     * native_function_flat_fp.h and defines DR_NATIVE_GATE, DR_NATIVE_IMPORT
-     * and, for relocated fields, DR_NATIVE_OPERAND. `index` is this function's
-     * gate. `symbol_suffix` separates modules that share link addresses. */
+     * native_function_flat_fp.h behind DR_NATIVE_GENERATED_ABI and defines
+     * DR_NATIVE_GATE, DR_NATIVE_IMPORT and, for relocated fields,
+     * DR_NATIVE_OPERAND. `index` is this function's gate. `symbol_suffix` separates modules that share link addresses. */
     bool flat;
     size_t index;
     const char* symbol_suffix;

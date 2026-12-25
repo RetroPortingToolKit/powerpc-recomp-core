@@ -99,7 +99,9 @@ separately and shares no layout with the ABI above, which it leaves unchanged.
   of register save or restore helpers is an entry as well: callers inline it and
   test its gate first.
 - `native_module.h` binds the shards to one `DrNativeModule`: entries, gates,
-  imports, exports and, with `--relocatable`, operands and the load bias.
+  imports, exports and, with `--relocatable`, operands and the load bias. The
+  output carries the ABI version it was generated for, as text, and does not
+  compile against another one.
 - Compile without FP contraction or fast-math. Results match `cpu/cpu.c`;
   FPSCR status bits are not updated.
 

@@ -764,7 +764,7 @@ int main(int argc, char** argv) {
         fprintf(stderr, "cannot reserve the guest window\n");
         return 1;
     }
-    CHECK(module->abi == DR_NATIVE_FLAT_ABI_VERSION && module->entry == fx.main && !strcmp(module->name, "fixture"));
+    CHECK(module->abi == 2u && module->abi == DR_NATIVE_FLAT_ABI_VERSION && module->entry == fx.main && !strcmp(module->name, "fixture"));
     CHECK(module->export_count == 3 && !strcmp(module->exports[1].name, "loop") && module->exports[1].address == fx.loop);
     CHECK(load_module(argv[1]) && dr_native_links_bind_module(links, module));
     CHECK(!control() && !helpers());

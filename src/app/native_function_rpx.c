@@ -2,6 +2,7 @@
 #include "app/native_function.h"
 #include "analysis/function_discovery.h"
 #include "backend/native_function_emit.h"
+#include "backend/native_function_flat_version.h"
 #include "backend/ppc_cycles.h"
 #include "frontend/container/rpx_module.h"
 #include "platform/fs.h"
@@ -176,6 +177,7 @@ static void write_header(FILE* out, const Rpx* rpx) {
         fprintf(out, "#include \"common/types.h\"\nextern u32 dr_native_bias%s;\n"
                      "#define DR_NATIVE_GUEST_PC(pc) ((u32)(pc)+dr_native_bias%s)\n"
                      "#define DR_NATIVE_CANONICAL_PC(pc) ((u32)(pc)-dr_native_bias%s)\n", s, s, s);
+    fprintf(out, "#define DR_NATIVE_GENERATED_ABI %u\n", DR_NATIVE_FLAT_ABI_VERSION);
     fprintf(out, "#include \"backend/native_function_flat_fp.h\"\n"
                  "extern u8 dr_native_gates%s[];\nextern DrNativeImport dr_native_imports%s[];\n"
                  "extern u32 dr_native_operands%s[];\nextern const DrNativeModule dr_native_module%s;\n"
@@ -322,7 +324,7 @@ static void write_catalog(FILE* out, const Rpx* rpx, size_t functions) {
         fprintf(out, "u32 dr_native_bias%s;\n", s);
     fprintf(out, "const DrNativeModule dr_native_module%s = {\n    ", s);
     write_string(out, rpx->name);
-    fprintf(out, ", DR_NATIVE_FLAT_ABI_VERSION, 0x%08Xu,\n    entries, %zu, dr_native_gates%s,\n"
+    fprintf(out, ", DR_NATIVE_GENERATED_ABI, 0x%08Xu,\n    entries, %zu, dr_native_gates%s,\n"
                  "    import_names, dr_native_imports%s, %u,\n    exports, %u,\n"
                  "    operand_sites, dr_native_operands%s, %zu,\n    ",
             plan->entry, functions, s, s, plan->import_count, plan->export_count, s, rpx->operand_count);
@@ -345,7 +347,7 @@ static bool emit_module(const Rpx* rpx, const char* directory, size_t* functions
     }
     if (ok) {
         write_catalog(catalog, rpx, *functions);
-        fputs(")\nset(DR_NATIVE_FLAT_ABI 1)\n", manifest);
+        fprintf(manifest, ")\nset(DR_NATIVE_FLAT_ABI %u)\n", DR_NATIVE_FLAT_ABI_VERSION);
     }
     FILE* files[] = {header, manifest, catalog};
     for (unsigned i = 0; i < 3; ++i) {

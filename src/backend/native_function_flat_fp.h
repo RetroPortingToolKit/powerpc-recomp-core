@@ -8,6 +8,10 @@
 #include "backend/native_function_flat_abi.h"
 #include "backend/native_function_fp.h"
 
+/* Only generated code includes this file, behind the version it was made for. */
+#if !defined(DR_NATIVE_GENERATED_ABI) || DR_NATIVE_GENERATED_ABI != DR_NATIVE_FLAT_ABI_VERSION
+#error "This code was generated for another version of the flat ABI. Generate it again."
+#endif
 #if defined(__FAST_MATH__)
 #error "PPC floating point requires strict floating-point compilation"
 #endif

@@ -16,12 +16,12 @@
  * are word aligned: a host that must unwind although the address matches sets
  * bit 0 (DR_NATIVE_LEAVE), and the base loop masks the low two bits. */
 #include "cpu/cpu.h"
+#include "backend/native_function_flat_version.h"
 #include "backend/native_function_ops.h"
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 
-#define DR_NATIVE_FLAT_ABI_VERSION 1u
 #define DR_NATIVE_LEAVE 1u
 
 /* A relocatable module defines these before including this header. */
