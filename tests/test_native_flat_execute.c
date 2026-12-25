@@ -162,6 +162,53 @@ static u32 place(u32 address) {
     return address >= FX_RODATA ? address + DATA_BIAS : address + FLAT_BIAS;
 }
 
+/* Relocates guest memory as a loader does, by the rules that check_link of
+ * test_rpx_module.c names. This is written without rpx_module_link: at the link
+ * addresses both have to leave the same bytes. */
+static bool relocate(RpxModule* input, const RpxPlan* plan) {
+    for (u32 i = 0; i < plan->relocation_count; ++i) {
+        const RpxPlanRelocation* r = &plan->relocations[i];
+        if (plan->sections[r->section].region == RPX_REGION_LOADER)
+            continue;
+        const u32 at = place(plan->sections[r->section].original + r->offset);
+        u32 value = (u32)r->addend;
+        if (r->kind == RPX_R_REL24) {
+            /* An import call reaches its thunk already. Nothing in the module
+             * is a branch away from an undefined function. */
+            if (r->symbol_section < 0)
+                continue;
+            value += place(r->symbol_value) - at;
+            guest_write(at, (guest_read(at, 4) & 0xfc000003u) | (value & 0x03fffffcu), 4);
+            continue;
+        }
+        value += r->import >= 0 ? HOST_VALUE : r->symbol_section < 0 ? r->symbol_value : place(r->symbol_value);
+        if (r->kind >= RPX_R_REL16_HA)
+            value -= at;
+        switch (r->kind) {
+        case RPX_R_ADDR32: guest_write(at, value, 4); break;
+        case RPX_R_ADDR16_LO: case RPX_R_REL16_LO: guest_write(at, value & 0xffffu, 2); break;
+        case RPX_R_ADDR16_HI: case RPX_R_REL16_HI: guest_write(at, value >> 16, 2); break;
+        case RPX_R_ADDR16_HA: case RPX_R_REL16_HA: guest_write(at, (value >> 16) + (value >> 15 & 1u), 2); break;
+        default: return false;
+        }
+    }
+    if (FLAT_BIAS)
+        return true;
+    if (!rpx_module_link(input, plan))
+        return false;
+    for (u32 i = 0; i < plan->relocation_count; ++i) {
+        const RpxPlanRelocation* r = &plan->relocations[i];
+        const RpxPlanSection* s = &plan->sections[r->section];
+        const u32 width = r->kind == RPX_R_ADDR32 || r->kind == RPX_R_REL24 ? 4u : 2u;
+        if (s->region != RPX_REGION_LOADER && r->symbol_section >= 0 &&
+            memcmp(guest(s->original + r->offset, width), input->sections[s->source].data + r->offset, width)) {
+            fprintf(stderr, "relocation at %08X differs between guest memory and the linked module\n", s->original + r->offset);
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool load_module(const char* path) {
     RpxModule input;
     RpxPlan plan;
@@ -171,19 +218,20 @@ static bool load_module(const char* path) {
         if (plan.sections[i].region != RPX_REGION_LOADER && plan.sections[i].initialized)
             memcpy(guest(place(plan.sections[i].original), plan.sections[i].size),
                    input.sections[plan.sections[i].source].data, plan.sections[i].size);
-    for (u32 i = 0; i < plan.relocation_count; ++i) {
-        const RpxPlanRelocation* r = &plan.relocations[i];
-        if (r->kind == RPX_R_ADDR32 && plan.sections[r->section].region != RPX_REGION_LOADER)
-            guest_write(place(plan.sections[r->section].original + r->offset),
-                        place(r->symbol_value) + (u32)r->addend, 4);
-    }
+    const bool relocated = relocate(&input, &plan);
     rpx_plan_free(&plan);
     rpx_module_free(&input);
+    if (!relocated)
+        return false;
     for (size_t i = 0; i < module->operand_count; ++i) {
         const DrNativeOperand* o = &module->operand_sites[i];
         const u32 value = o->import >= 0 ? HOST_VALUE + o->target :
                           o->import == DR_NATIVE_OPERAND_ABSOLUTE ? o->target : place(o->target);
         module->operands[i] = o->kind == 4 ? value & 0xffffu : o->kind == 5 ? value >> 16 : (value + 0x8000u) >> 16;
+        if (module->operands[i] != (guest_read(place(o->site), 4) & 0xffffu)) {
+            fprintf(stderr, "operand at %08X differs from the loaded instruction\n", o->site);
+            return false;
+        }
     }
     for (size_t i = 0; i < module->import_count; ++i)
         if (!module->import_names[i].data) {
@@ -205,11 +253,15 @@ static const DrNativeEntry* entry_containing(u32 pc) {
     return NULL;
 }
 
-/* Dispatches until control reaches STOP. */
+/* Runs guest memory as it is and no compiled code. */
+static bool interpret_only;
+
+/* Dispatches until control reaches STOP or an exception is taken. */
 static void run(DrNativeCpu* cpu) {
     while ((cpu->state.pc &= ~3u) != STOP) {
         const u32 pc = cpu->state.pc;
-        if (pc == HOST_ADD) {
+        if (pc == HOST_ADD || pc == place(fx.thunk)) {
+            cpu->state.pc = HOST_ADD;
             host_add(cpu, window);
             continue;
         }
@@ -220,7 +272,7 @@ static void run(DrNativeCpu* cpu) {
             cpu->state.pc = cpu->state.lr;
             continue;
         }
-        const DrNativeFunction linked = dr_native_linked(cpu, pc);
+        const DrNativeFunction linked = interpret_only ? dr_native_leave : dr_native_linked(cpu, pc);
         if (linked != dr_native_leave) {
             linked(cpu, window);
             if (cpu->state.pc != pc)
@@ -228,20 +280,24 @@ static void run(DrNativeCpu* cpu) {
         }
         const DrNativeEntry* entry = entry_containing(pc);
         /* A gated entry runs as it is in memory. */
-        const DrNativeContinuations* c = entry && !module->gates[entry - module->entries] ? entry->continuations : NULL;
-        bool entered = false;
-        for (size_t i = 0; c && i < c->count && !entered; ++i)
+        const bool native = entry && !interpret_only && !module->gates[entry - module->entries];
+        const DrNativeContinuations* c = native ? entry->continuations : NULL;
+        const u64 work = cpu->work;
+        for (size_t i = 0; c && i < c->count; ++i)
             if (c->points[i] + FLAT_BIAS == pc) {
                 c->run(cpu, window);
-                entered = true;
+                break;
             }
-        if (entered)
+        /* Without progress the instruction is one that compiled code hands over. */
+        if (cpu->state.pc != pc || cpu->work != work)
             continue;
         const PPCInst in = ppc_decode((u32)guest_read(pc, 4), pc);
         ++interpreted;
         ++cpu->work;
-        if (!dr_ppc_interpret_decoded(&cpu->state, &in) || cpu->state.exception)
+        if (!dr_ppc_interpret_decoded(&cpu->state, &in))
             abort();
+        if (cpu->state.exception)
+            return;
     }
 }
 
@@ -359,11 +415,89 @@ static int helpers(void) {
     run(&cpu);
     CHECK(redirects == 1 && cpu.state.gpr[29] == 0x77u && cpu.work == 29u && !interpreted);
     gate_in_import = NULL;
+
+    /* Conditional branches to a helper, taken and not taken. */
+    for (u32 skipped = 0; skipped < 2; ++skipped) {
+        *gates[1] = 0;
+        cpu = start_spill(fx.spill_if);
+        cpu.state.gpr[3] = skipped;
+        run(&cpu);
+        CHECK(cpu.state.gpr[30] == (skipped ? 9u : 0x30u) && cpu.state.gpr[3] == 2u * skipped && !interpreted);
+        CHECK(cpu.work == (skipped ? 9u : 13u));
+        *gates[0] = 1;
+        cpu = start_spill(fx.spill_if);
+        cpu.state.gpr[3] = skipped;
+        run(&cpu);
+        CHECK(cpu.state.gpr[30] == (skipped ? 9u : 0x30u) && cpu.work == (skipped ? 9u : 13u) && interpreted == (skipped ? 0u : 3u));
+        *gates[0] = 0;
+        *gates[1] = 1;
+        redirected = fx_helper(fx.rest_gpr, 30) + FLAT_BIAS;
+        cpu = start_spill(fx.spill_if);
+        cpu.state.gpr[3] = skipped;
+        run(&cpu);
+        CHECK(redirects == 1u - skipped && cpu.state.gpr[30] == (skipped ? 9u : 0x77u) && cpu.work == (skipped ? 9u : 10u));
+    }
+    *gates[1] = 0;
     redirected = 1u;
+
+    /* With floating point disabled the branch to an FPR helper executes, and
+     * the first floating-point instruction there takes the interrupt. SRR0 is
+     * the address of that instruction (PowerPC OEA). */
+    cpu = start_spill(fx.spill);
+    cpu.state.msr = 0;
+    run(&cpu);
+    CHECK(cpu.state.exception == PPC_EXC_FP_UNAVAILABLE && cpu.state.srr0 == save30 &&
+          cpu.state.lr == fx.spill + 24u + FLAT_BIAS);
+    /* A changed helper that begins with an integer store gets one further. */
+    guest_write(save30, FX_D(36, 3, 11, 0u - 16u), 4);
+    guest_write(STACK - 48u, 0, 4);
+    *gates[2] = 1;
+    cpu = start_spill(fx.spill);
+    cpu.state.msr = 0;
+    run(&cpu);
+    CHECK(cpu.state.exception == PPC_EXC_FP_UNAVAILABLE && cpu.state.srr0 == save30 + 4u &&
+          cpu.state.lr == fx.spill + 24u + FLAT_BIAS && guest_read(STACK - 48u, 4) == 5u);
+    guest_write(save30, fpr_word, 4);
+    *gates[2] = 0;
     *gates[1] = 0;
     cpu = start_spill(fx.spill);
     run(&cpu);
     CHECK(spilled(&cpu, 0x29u, 1.5) && cpu.work == 33u && !interpreted);
+    return 0;
+}
+
+/* Compiled code does what the relocated instructions in guest memory do. */
+static int agreement(void) {
+    const u32 functions[] = {
+        fx.main, fx.leaf, fx.branch_switch, fx.carry_switch, fx.table_switch, fx.loop, fx.indirect, fx.call_import,
+        fx.tail_import, fx.trap, fx.restore_tail, fx.other, fx.stale_call, fx.stale_tail, fx.stale_field,
+        fx.stale_switch, fx.loaded_word, fx.spill, fx.spill_tail, fx.spill_if,
+    };
+    enum { FRAME = 80 };
+    const u32 frame = STACK - 64u;
+    for (size_t i = 0; i < sizeof(functions) / sizeof(*functions); ++i)
+        for (u32 r3 = 0; r3 < 5; ++r3) {
+            DrNativeCpu cpu[2];
+            unsigned char stack[2][FRAME];
+            for (unsigned plain = 0; plain < 2; ++plain) {
+                memset(guest(frame, FRAME), 0, FRAME);
+                cpu[plain] = start_spill(functions[i]);
+                cpu[plain].state.gpr[3] = r3;
+                cpu[plain].state.gpr[4] = 50;
+                cpu[plain].state.gpr[12] = fx.leaf + FLAT_BIAS;
+                interpret_only = plain;
+                run(&cpu[plain]);
+                interpret_only = false;
+                memcpy(stack[plain], guest(frame, FRAME), FRAME);
+            }
+            const CPUState *a = &cpu[0].state, *b = &cpu[1].state;
+            if (a->pc != b->pc || a->cr != b->cr || a->lr != b->lr || a->ctr != b->ctr || a->xer != b->xer ||
+                memcmp(a->gpr, b->gpr, sizeof(a->gpr)) || memcmp(a->fpr, b->fpr, sizeof(a->fpr)) ||
+                memcmp(stack[0], stack[1], FRAME) || cpu[0].work != cpu[1].work || a->exception || b->exception) {
+                fprintf(stderr, "function %08X with r3=%u differs from the code in memory\n", functions[i], r3);
+                return 1;
+            }
+        }
     return 0;
 }
 
@@ -767,7 +901,7 @@ int main(int argc, char** argv) {
     CHECK(module->abi == 2u && module->abi == DR_NATIVE_FLAT_ABI_VERSION && module->entry == fx.main && !strcmp(module->name, "fixture"));
     CHECK(module->export_count == 3 && !strcmp(module->exports[1].name, "loop") && module->exports[1].address == fx.loop);
     CHECK(load_module(argv[1]) && dr_native_links_bind_module(links, module));
-    CHECK(!control() && !helpers());
+    CHECK(!control() && !helpers() && !agreement());
     unsigned left = 0, failed = 0, hardware = 0;
     CHECK(!compare_corpus(&hardware) && hardware == INTEGER_CORPUS_SIZE);
     unsigned long long compared = 0;

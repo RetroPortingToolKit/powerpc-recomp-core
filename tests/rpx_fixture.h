@@ -45,7 +45,8 @@ typedef struct {
     u32 main, leaf, branch_switch, carry_switch, table_switch, loop, indirect, atomic, spr, call_import, tail_import, trap, clear,
         fallthrough, optional, poll, restore, restore_tail, thunk;
     u32 other, stale_call, stale_tail, stale_field, stale_switch, stale_table, loaded_word;
-    u32 save_gpr, rest_gpr, save_fpr, rest_fpr, spill, spill_tail;
+    u32 save_gpr, rest_gpr, save_fpr, rest_fpr, spill, spill_tail, spill_if;
+    u32 distance; /* three halves relative to themselves, in .rodata */
     u32 case_table;
     u32 words[FX_MAX_WORDS];
     u32 word_count;
@@ -495,6 +496,17 @@ static inline void fx_code(Fx* f) {
     fx_put(f, FX_LI(30, 9));
     fx_put(f, FX_MTSPR(8, 12));
     fx_put(f, FX_B(fx_pc(f), fx_helper(f->rest_gpr, 30)));
+    /* Both only if r3 is zero: bcl and bc to a helper. */
+    f->spill_if = fx_start(f);
+    fx_put(f, FX_MFSPR(12, 8));
+    fx_put(f, FX_D(14, 11, 1, 0));
+    fx_put(f, FX_D(11, 0, 3, 0));
+    fx_put(f, FX_BC(12, 2, fx_pc(f), fx_helper(f->save_gpr, 30)) | 1u);
+    fx_put(f, FX_LI(30, 9));
+    fx_put(f, FX_MTSPR(8, 12));
+    fx_put(f, FX_BC(12, 2, fx_pc(f), fx_helper(f->rest_gpr, 30)));
+    fx_put(f, FX_D(14, 3, 3, 1));
+    fx_put(f, FX_BLR);
     while (fx_pc(f) < FX_CASES)
         fx_put(f, 0);
 }
@@ -511,12 +523,14 @@ static inline void fx_build(Fx* f) {
         fx_put(f, f->cases[i]);
         fx_put(f, FX_BLR);
     }
-    /* The distance from a word of .rodata to $DATA, as two halves. The last
-     * relocation stays the one of the last case. */
+    /* The distance from a word of .rodata to $DATA, as two halves, and the
+     * adjusted high half of a distance to $DATA+0x9234 whose low half is
+     * negative. The last relocation stays the one of the last case. */
     const FxReloc last = f->data_relocs[f->data_reloc_count - 1u];
-    const u32 distance = FX_RODATA + f->rodata_count * 4u + 4u;
+    const u32 distance = f->distance = FX_RODATA + f->rodata_count * 4u + 4u;
     f->data_relocs[f->data_reloc_count - 1u] = (FxReloc){distance, FX_SYM_DATA, 252, 0};
     f->data_relocs[f->data_reloc_count++] = (FxReloc){distance + 2u, FX_SYM_DATA, 253, 2};
+    f->data_relocs[f->data_reloc_count++] = (FxReloc){distance + 4u, FX_SYM_DATA, 251, 0x9238};
     f->data_relocs[f->data_reloc_count++] = last;
     f->thunk = fx_pc(f) + FX_THUNK_GAP;
     for (u32 i = 0; i < f->text_reloc_count; ++i)
@@ -536,6 +550,7 @@ static inline void fx_build(Fx* f) {
         fx_be32(&data[FX_SEC_RODATA], f->rodata[i]);
     fx_be32(&data[FX_SEC_RODATA], 0);
     fx_be32(&data[FX_SEC_RODATA], FX_DATA - distance);
+    fx_be32(&data[FX_SEC_RODATA], 0x77770000u);
     fx_be32(&data[FX_SEC_DATA], 0x1234u);
     fx_be32(&data[FX_SEC_DATA], 0);
     /* Export tables: count, checksum, {address, name offset}, names. */

@@ -123,6 +123,12 @@ static int check_link(const Fx* f, RpxModule* module, const RpxPlan* plan) {
     CHECK(read_be32(text->data + field + 8u) == 0x3ca01000u && read_be32(text->data + field + 12u) == 0x60a5d234u);
     for (u32 i = 0; i < 3; ++i)
         CHECK(read_be32(table->data + (f->stale_table - FX_RODATA) + 4u * i) == f->stale_switch + 32u + 8u * i);
+    /* Halves of S+A-P: Green Hills numbers 251 to 253, in Cemu's RPL loader. The
+     * low half of the third one is negative, so its high half is one more. */
+    const u8* halves = table->data + (f->distance - FX_RODATA);
+    const u32 distance = FX_DATA - f->distance;
+    CHECK(read_be16(halves) == distance >> 16 && read_be16(halves + 2u) == (distance & 0xffffu));
+    CHECK(((distance + 0x9234u) & 0x8000u) && read_be16(halves + 4u) == (distance >> 16) + 1u && !read_be16(halves + 6u));
     /* Nothing else moved: neither the fields that agree nor those of imports
      * and undefined symbols, nor the file. */
     u32 changed = 0;
