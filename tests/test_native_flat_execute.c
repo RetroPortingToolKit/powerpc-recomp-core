@@ -168,9 +168,9 @@ static bool load_module(const char* path) {
                    input.sections[plan.sections[i].source].data, plan.sections[i].size);
     for (u32 i = 0; i < plan.relocation_count; ++i) {
         const RpxPlanRelocation* r = &plan.relocations[i];
-        if (r->kind == RPX_R_ADDR32)
+        if (r->kind == RPX_R_ADDR32 && plan.sections[r->section].region != RPX_REGION_LOADER)
             guest_write(place(plan.sections[r->section].original + r->offset),
-                        place(r->symbol_value + (u32)r->addend), 4);
+                        place(r->symbol_value) + (u32)r->addend, 4);
     }
     rpx_plan_free(&plan);
     rpx_module_free(&input);
@@ -286,7 +286,32 @@ static int control(void) {
         cpu.state.gpr[3] = i;
         run(&cpu);
         CHECK(cpu.state.gpr[3] == (i < 3 ? 11u + 10u * i : 41u) && !interpreted);
+        cpu = start(fx.stale_switch);
+        cpu.state.gpr[3] = i;
+        run(&cpu);
+        CHECK(cpu.state.gpr[3] == (i < 3 ? 11u + 10u * i : 41u) && !interpreted);
     }
+
+    /* Compiled code goes where the relocations of the module say, as the loaded
+     * module does, whatever the fields in the file hold (check_link of
+     * test_rpx_module.c has the rules). */
+    cpu = start(fx.stale_call);
+    run(&cpu);
+    CHECK(cpu.state.gpr[3] == 51u && cpu.work == 7u && !interpreted);
+    cpu = start(fx.stale_tail);
+    run(&cpu);
+    CHECK(cpu.state.gpr[3] == 50u && cpu.work == 3u && !interpreted);
+    cpu = start(fx.stale_field);
+    run(&cpu);
+    CHECK(cpu.state.gpr[4] == place(FX_DATA) + 0x9234u && cpu.state.gpr[5] == cpu.state.gpr[4] && !interpreted);
+    /* An address in the place of an instruction is another instruction at
+     * another load address: 38630001 is addi r3,r3,1, and 3c640001 behind
+     * 0x04010000 is addis r3,r4,1. */
+    cpu = start(fx.loaded_word);
+    cpu.state.gpr[3] = 5;
+    cpu.state.gpr[4] = 7;
+    run(&cpu);
+    CHECK(cpu.state.gpr[3] == (FLAT_BIAS ? 0x10007u : 6u) && cpu.work == 3u && interpreted == (FLAT_BIAS ? 2u : 0u));
 
     /* The deadline is looked at on entry and at each loop head. */
     cpu = start(fx.loop);

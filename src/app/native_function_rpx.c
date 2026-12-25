@@ -12,9 +12,11 @@
 /* function-native-rpx: host functions and one DrNativeModule for a Wii U RPX
  * or RPL, for backend/native_function_flat_abi.h.
  *
- * A module at its link addresses needs operands only for imported data. A
- * relocatable one reads every relocated instruction field from its operand
- * table, so one compilation serves every load address. */
+ * The relocations decide what is compiled, not the fields in the file: the
+ * module is linked at its own addresses first. A module at its link addresses
+ * then needs operands only for fields whose value lies outside it. A relocatable
+ * one reads every relocated instruction field from its operand table, so one
+ * compilation serves every load address. */
 enum { SHARD_WORDS = 1024 };
 
 typedef struct {
@@ -41,6 +43,21 @@ static const u8* image_bytes(const RpxModule* module, u32 address, u32 size) {
     const RpxSection* section = rpx_module_section_at(module, address);
     return section && section->data && size <= section->size - (address - section->address)
                ? section->data + (address - section->address) : NULL;
+}
+
+/* Whether the word is known only once it is loaded. An address in the place of
+ * an instruction moves with the module; a branch inside it does not. */
+static bool loader_completes(const Rpx* rpx, const RpxPlanWord* word) {
+    const RpxPlanRelocation* r = &rpx->plan.relocations[word->relocation];
+    if (word->kind == RPX_R_REL24)
+        return r->import < 0 && r->symbol_section < 0;
+    return word->kind == RPX_R_ADDR32 && (rpx->relocatable || r->symbol_section < 0);
+}
+
+/* Whether the instruction takes its field from the operand table. */
+static bool takes_operand(const Rpx* rpx, const RpxPlanWord* word) {
+    return word->kind != RPX_R_REL24 && word->kind != RPX_R_ADDR32 &&
+           (rpx->relocatable || rpx->plan.relocations[word->relocation].symbol_section < 0);
 }
 
 static bool discover(Rpx* rpx, DrDiscoveryStats* stats) {
@@ -72,11 +89,9 @@ static bool discover(Rpx* rpx, DrDiscoveryStats* stats) {
                 pointers[input.pointer_count++] = (DrDiscoveryPointer){
                     plan->sections[r->section].original + r->offset, r->symbol_value + (u32)r->addend};
         }
-        for (u32 i = 0; i < plan->word_count; ++i) {
-            const RpxPlanRelocation* r = &plan->relocations[plan->words[i].relocation];
-            if (r->kind == RPX_R_REL24 && r->import < 0 && r->symbol_section < 0)
+        for (u32 i = 0; i < plan->word_count; ++i)
+            if (loader_completes(rpx, &plan->words[i]))
                 loaded[input.loaded_count++] = plan->words[i].address;
-        }
         ok = dr_discover_image_functions(&input, &rpx->symbols, stats);
     }
     free(text);
@@ -128,19 +143,15 @@ static bool collect_fields(Rpx* rpx) {
         const RpxPlanWord* word = &plan->words[i];
         const RpxPlanRelocation* r = &plan->relocations[word->relocation];
         DrNativeRelocation* field = &rpx->fields[rpx->field_count];
-        if (word->kind == RPX_R_REL24) {
-            /* A branch inside the module moves with it. */
-            if (r->import >= 0) {
-                *field = (DrNativeRelocation){word->address, (u32)r->import, DR_NATIVE_IMPORT24, NULL};
-                ++rpx->field_count;
-            } else if (r->symbol_section < 0) {
-                *field = (DrNativeRelocation){word->address, 0, DR_NATIVE_LOADED24, NULL};
-                ++rpx->field_count;
-            }
-        } else if (rpx->relocatable || r->import >= 0) {
+        if (loader_completes(rpx, word))
+            *field = (DrNativeRelocation){word->address, 0, DR_NATIVE_LOADED, NULL};
+        else if (word->kind == RPX_R_REL24 && r->import >= 0)
+            *field = (DrNativeRelocation){word->address, (u32)r->import, DR_NATIVE_IMPORT24, NULL};
+        else if (takes_operand(rpx, word))
             *field = (DrNativeRelocation){word->address, (u32)rpx->operand_count++, (u8)word->kind, NULL};
-            ++rpx->field_count;
-        }
+        else
+            continue; /* compiled as linked */
+        ++rpx->field_count;
     }
     return true;
 }
@@ -275,7 +286,7 @@ static void write_catalog(FILE* out, const Rpx* rpx, size_t functions) {
     fputs("    {0}\n};\nstatic const DrNativeOperand operand_sites[] = {\n", out);
     for (u32 i = 0, n = 0; i < plan->word_count; ++i) {
         const RpxPlanRelocation* r = &plan->relocations[plan->words[i].relocation];
-        if (plan->words[i].kind == RPX_R_REL24 || (!rpx->relocatable && r->import < 0))
+        if (!takes_operand(rpx, &plan->words[i]))
             continue;
         const u32 target = (r->import >= 0 ? 0u : r->symbol_value) + (u32)r->addend;
         const s32 origin = r->import >= 0 ? r->import : r->symbol_section < 0 ? -2 : -1; /* DR_NATIVE_OPERAND_ABSOLUTE */
@@ -344,8 +355,9 @@ int dr_native_function_rpx_main(int argc, char** argv) {
     size_t functions = 0;
     unsigned shards = 0;
     const bool ok = rpx_module_load(&rpx.module, argv[2]) && rpx_plan_create(&rpx.plan, &rpx.module) &&
-                    discover(&rpx, &stats) && collect_targets(&rpx) && collect_fields(&rpx) &&
-                    make_dir_tree(argv[4]) && emit_module(&rpx, argv[4], &functions, &shards);
+                    rpx_module_link(&rpx.module, &rpx.plan) && discover(&rpx, &stats) &&
+                    collect_targets(&rpx) && collect_fields(&rpx) && make_dir_tree(argv[4]) &&
+                    emit_module(&rpx, argv[4], &functions, &shards);
     if (ok)
         printf("%s: %zu functions in %u sources, %zu jump tables, %zu branch tables, %zu switch targets, "
                "%u imports, %zu operands; %u of %u text bytes covered\n",

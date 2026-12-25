@@ -230,6 +230,18 @@ const RpxSection* rpx_module_section_at(const RpxModule* module, u32 address) {
     return NULL;
 }
 
+/* Gives a section bytes of its own to change; the file stays as it was read. */
+static bool own_section(RpxSection* section) {
+    if (section->owned)
+        return true;
+    u8* bytes = malloc(section->size ? section->size : 1u);
+    if (!bytes)
+        return false;
+    memcpy(bytes, section->data, section->size);
+    section->data = section->owned = bytes;
+    return true;
+}
+
 typedef struct { u32 section, offset, value; } WordPatch;
 
 static RpxSection* code_at(RpxModule* module, u32 address, u32* index) {
@@ -283,14 +295,9 @@ bool rpx_module_patch_code(RpxModule* module, const char* path) {
     fclose(file);
     for (size_t i = 0; i < count && ok; ++i) {
         RpxSection* section = &module->sections[patches[i].section];
-        if (!section->owned) {
-            section->owned = malloc(section->size);
-            if (!section->owned) {
-                ok = false;
-                break;
-            }
-            memcpy(section->owned, section->data, section->size);
-            section->data = section->owned;
+        if (!own_section(section)) {
+            ok = false;
+            break;
         }
         write_be32(section->owned + patches[i].offset, patches[i].value);
     }
@@ -318,6 +325,11 @@ static int compare_patch(const void* a, const void* b) {
 static u32 relocation_width(u32 kind) {
     return kind == RPX_R_ADDR32 || kind == RPX_R_REL24 ? 4u : 2u;
 }
+
+/* S + A of the ELF relocation rules, at the link addresses. */
+static u32 relocated_value(const RpxPlanRelocation* r) { return r->symbol_value + (u32)r->addend; }
+/* What the 24-bit word displacement of an I-form branch can hold. */
+static bool branch_reaches(u32 distance) { return !(distance & 3u) && distance + 0x02000000u < 0x04000000u; }
 
 static bool plan_sections(RpxPlan* plan, const RpxModule* module, s32* planned) {
     bool entry = false;
@@ -452,12 +464,18 @@ static bool plan_relocations(RpxPlan* plan, const RpxModule* module, const s32* 
         } else if (symbol->raw_section != SECTION_ABSOLUTE) {
             return fail("relocation names an undefined symbol", source->address);
         }
+        if (kind == RPX_R_REL24) {
+            const u32 raw = read_be32(section->data + offset), value = relocated_value(out);
+            if (raw >> 26 != 18u)
+                return fail("relocation is not a supported instruction field", source->address);
+            if (out->symbol_section >= 0 && !branch_reaches(raw & 2u ? value : value - source->address))
+                return fail("branch relocation does not reach its target", source->address);
+        }
         if (rpx_section_is_code(section)) {
             const u32 word = source->address & ~3u;
             if (!allowed_field(section, source))
                 return fail("relocation is not a supported instruction field", source->address);
-            if (kind != RPX_R_ADDR32)
-                plan->words[plan->word_count++] = (RpxPlanWord){word, kind, plan->relocation_count};
+            plan->words[plan->word_count++] = (RpxPlanWord){word, kind, plan->relocation_count};
             if (kind == RPX_R_REL24 && symbol->library) {
                 /* The fixed linker already points these branches at local
                  * thunks, often in the gap behind .text without input bytes. */
@@ -504,6 +522,34 @@ static bool plan_relocations(RpxPlan* plan, const RpxModule* module, const s32* 
     return true;
 }
 
+/* The address of every export in table order: a relocation of the table entry
+ * decides, as it does in the loaded table. */
+static bool place_exports(RpxPlan* plan, const RpxModule* module) {
+    u32* first = calloc(plan->section_count + 1u, sizeof(*first));
+    if (!first)
+        return false;
+    u32 count = 0;
+    for (u32 s = 0; s < plan->section_count; ++s) {
+        const RpxSection* table = &module->sections[plan->sections[s].source];
+        first[s] = count;
+        if (table->type != RPX_SHT_EXPORTS)
+            continue;
+        for (u32 i = 0, own = read_be32(table->data); i < own; ++i)
+            plan->exports[count++].original = read_be32(table->data + 8u + 8u*i);
+    }
+    for (u32 i = 0; i < plan->relocation_count; ++i) {
+        const RpxPlanRelocation* r = &plan->relocations[i];
+        const RpxSection* table = &module->sections[plan->sections[r->section].source];
+        if (table->type != RPX_SHT_EXPORTS || r->kind != RPX_R_ADDR32 || r->offset < 8u || (r->offset & 7u) ||
+            r->offset / 8u - 1u >= read_be32(table->data))
+            continue;
+        /* No section holds the last address: another module's symbol is refused below. */
+        plan->exports[first[r->section] + r->offset / 8u - 1u].original = r->import >= 0 ? UINT32_MAX : relocated_value(r);
+    }
+    free(first);
+    return true;
+}
+
 static bool plan_exports(RpxPlan* plan, const RpxModule* module) {
     u32 total = 0;
     for (int pass = 0; pass < 2; ++pass) {
@@ -519,7 +565,7 @@ static bool plan_exports(RpxPlan* plan, const RpxModule* module) {
                 continue;
             }
             for (u32 i = 0; i < count; ++i) {
-                const u32 address = read_be32(table->data + 8u + 8u*i), at = read_be32(table->data + 12u + 8u*i);
+                const u32 address = plan->exports[plan->export_count].original, at = read_be32(table->data + 12u + 8u*i);
                 const char* name = at < 8u + 8u*count ? NULL : name_at(table, at);
                 const bool data = !(table->flags & RPX_SHF_EXEC);
                 s32 owner = -1;
@@ -537,7 +583,7 @@ static bool plan_exports(RpxPlan* plan, const RpxModule* module) {
                 plan->exports[plan->export_count++] = (RpxPlanExport){name, data, (u32)owner, address};
             }
         }
-        if (!pass && !(plan->exports = calloc(total + 1u, sizeof(*plan->exports))))
+        if (!pass && (!(plan->exports = calloc(total + 1u, sizeof(*plan->exports))) || !place_exports(plan, module)))
             return false;
     }
     return true;
@@ -590,6 +636,38 @@ bool rpx_plan_create(RpxPlan* plan, const RpxModule* module) {
     if (!ok)
         rpx_plan_free(plan);
     return ok;
+}
+
+bool rpx_module_link(RpxModule* module, const RpxPlan* plan) {
+    for (u32 i = 0; i < plan->relocation_count; ++i) {
+        const RpxPlanRelocation* r = &plan->relocations[i];
+        if (r->symbol_section < 0)
+            continue;
+        const RpxPlanSection* place = &plan->sections[r->section];
+        RpxSection* section = &module->sections[place->source];
+        if (!own_section(section))
+            return fail("section does not fit in memory", section->address);
+        u8* field = section->owned + r->offset;
+        const u32 value = relocated_value(r), distance = value - (place->original + r->offset);
+        switch (r->kind) {
+        case RPX_R_ADDR32: write_be32(field, value); break;
+        case RPX_R_ADDR16_LO: write_be16(field, (u16)value); break;
+        case RPX_R_ADDR16_HI: write_be16(field, (u16)(value >> 16)); break;
+        case RPX_R_ADDR16_HA: write_be16(field, (u16)((value + 0x8000u) >> 16)); break;
+        case RPX_R_REL16_LO: write_be16(field, (u16)distance); break;
+        case RPX_R_REL16_HI: write_be16(field, (u16)(distance >> 16)); break;
+        case RPX_R_REL16_HA: write_be16(field, (u16)((distance + 0x8000u) >> 16)); break;
+        case RPX_R_REL24: {
+            /* The opcode and the AA and LK bits stay. */
+            const u32 raw = read_be32(field);
+            write_be32(field, (raw & ~0x03fffffcu) | ((raw & 2u ? value : distance) & 0x03fffffcu));
+            break;
+        }
+        default:
+            return fail("relocation kind is unsupported", place->original + r->offset);
+        }
+    }
+    return true;
 }
 
 void rpx_plan_free(RpxPlan* plan) {

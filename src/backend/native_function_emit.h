@@ -14,9 +14,10 @@ enum { DR_NATIVE_ADDR16_LO=4, DR_NATIVE_ADDR16_HI=5, DR_NATIVE_ADDR16_HA=6,
        DR_NATIVE_REL24=10, DR_NATIVE_REL14=11,
        /* A branch to import `operand`; flat ABI only. */
        DR_NATIVE_IMPORT24=0x80,
-       /* A branch that only the loader resolves, to nothing the module holds:
-        * the interpreter runs the loaded word. Flat ABI only. */
-       DR_NATIVE_LOADED24=0x81 };
+       /* A word that only the loader completes: a branch to nothing the module
+        * holds, or an address in the place of an instruction. The interpreter
+        * runs the loaded word. Flat ABI only. */
+       DR_NATIVE_LOADED=0x81 };
 typedef enum { DR_NATIVE_REL_NO_TRANSITION, DR_NATIVE_REL_LINK, DR_NATIVE_REL_UNLINK } DrNativeRelAction;
 
 typedef struct {

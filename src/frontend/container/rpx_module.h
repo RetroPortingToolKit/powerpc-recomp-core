@@ -88,7 +88,7 @@ typedef struct {
 typedef struct { const char* name; bool data; u32 section, original; } RpxPlanExport;
 /* The code address that calls to an import reach. */
 typedef struct { u32 original, import; } RpxPlanThunk;
-/* An instruction with a relocated field. */
+/* A word of code that a relocation changes. ADDR32 replaces all of it. */
 typedef struct { u32 address, kind, relocation; } RpxPlanWord;
 typedef struct { u32 first, end; } RpxPlanRange;
 
@@ -107,6 +107,12 @@ typedef struct {
 
 /* Names stay owned by the module, which must outlive the plan. */
 bool rpx_plan_create(RpxPlan* plan, const RpxModule* module);
+/* Writes into the sections of the module what a loader at the link addresses
+ * writes for every relocation to a symbol of the module itself. The bytes in
+ * the file need not agree: a loader overwrites them, so whoever reads code,
+ * tables or pointers reads them after this. Fields of imports, absolute symbols
+ * and undefined ones stay as they are; only the loader knows them. */
+bool rpx_module_link(RpxModule* module, const RpxPlan* plan);
 void rpx_plan_free(RpxPlan* plan);
 
 #endif

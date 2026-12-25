@@ -122,7 +122,7 @@ static NativeRegisterFlow* native_register_flow(const DrNativeSymbols* symbols,
                 node->edge.kind=relocation->helper ? DR_NATIVE_SAVE_RESTORE :
                     (in->lk ? DR_NATIVE_CALL_FUNCTION : DR_NATIVE_BRANCH_FUNCTION);
                 node->edge.symbol=relocation->helper;
-            } else if(relocation->kind==DR_NATIVE_LOADED24) {
+            } else if(relocation->kind==DR_NATIVE_LOADED) {
                 node->edge=(DrNativeTransfer){DR_NATIVE_UNBOUND,NULL,0,false};
             }
         }

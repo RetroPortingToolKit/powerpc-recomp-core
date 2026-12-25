@@ -33,6 +33,15 @@ static bool refuses_word(const char* path, const Fx* f, size_t at, u32 value) {
     return refused;
 }
 
+/* The file offset of the relocation of a text address. */
+static size_t text_reloc(const Fx* f, u32 address) {
+    u32 i = 0;
+    while (f->text_relocs[i].address != address)
+        if (++i == f->text_reloc_count)
+            abort();
+    return read_be32(f->file + fx_header(FX_SEC_RELA_TEXT, 4)) + i * 12u;
+}
+
 static int check_plan(const Fx* f, const RpxModule* module, const RpxPlan* plan) {
     CHECK(plan->entry == f->main);
     CHECK(plan->section_count == 8);
@@ -51,7 +60,7 @@ static int check_plan(const Fx* f, const RpxModule* module, const RpxPlan* plan)
     CHECK(!strcmp(plan->exports[0].name, "main") && plan->exports[0].original == f->main && !plan->exports[0].data);
     CHECK(!strcmp(plan->exports[1].name, "loop") && plan->exports[1].original == f->loop);
     CHECK(!strcmp(plan->exports[2].name, "counter") && plan->exports[2].original == FX_DATA && plan->exports[2].data);
-    CHECK(plan->relocation_count == f->text_reloc_count + f->data_reloc_count);
+    CHECK(plan->relocation_count == f->text_reloc_count + f->data_reloc_count + 1u);
     CHECK(plan->word_count == f->text_reloc_count);
     for (u32 i = 0; i < plan->word_count; ++i) {
         const RpxPlanRelocation* r = &plan->relocations[plan->words[i].relocation];
@@ -62,6 +71,33 @@ static int check_plan(const Fx* f, const RpxModule* module, const RpxPlan* plan)
     }
     CHECK(rpx_module_section_at(module, FX_DATA) == &module->sections[FX_SEC_DATA]);
     CHECK(!rpx_module_section_at(module, 0x30000000u));
+    return 0;
+}
+
+/* What the relocations make of the fields, by the relocation types of the
+ * System V ABI, PowerPC Processor Supplement: R_PPC_ADDR32 is S+A, R_PPC_ADDR16_LO,
+ * _HI and _HA are its low, high and adjusted high half, R_PPC_REL24 is the word
+ * displacement S+A-P. The entries are of type SHT_RELA, whose addend is
+ * explicit, so what a field held before is no part of its value. */
+static int check_link(const Fx* f, RpxModule* module, const RpxPlan* plan) {
+    const u32 call = f->stale_call + 4u - FX_TEXT, tail = f->stale_tail - FX_TEXT, field = f->stale_field - FX_TEXT;
+    const RpxSection *text = &module->sections[FX_SEC_TEXT], *table = &module->sections[FX_SEC_RODATA];
+    CHECK(read_be32(text->data + call) == FX_BL(f->stale_call + 4u, f->leaf));
+    CHECK(rpx_module_link(module, plan));
+    CHECK(read_be32(text->data + call) == FX_BL(f->stale_call + 4u, f->other));
+    CHECK(read_be32(text->data + tail) == FX_B(f->stale_tail, f->other));
+    /* $DATA + 0x9234 is 0x1000d234. */
+    CHECK(read_be32(text->data + field) == 0x3c801001u && read_be32(text->data + field + 4u) == 0x3884d234u);
+    CHECK(read_be32(text->data + field + 8u) == 0x3ca01000u && read_be32(text->data + field + 12u) == 0x60a5d234u);
+    for (u32 i = 0; i < 3; ++i)
+        CHECK(read_be32(table->data + (f->stale_table - FX_RODATA) + 4u * i) == f->stale_switch + 32u + 8u * i);
+    /* Nothing else moved: neither the fields that agree nor those of imports
+     * and undefined symbols, nor the file. */
+    u32 changed = 0;
+    for (u32 i = 0; i < f->word_count; ++i)
+        changed += read_be32(text->data + 4u * i) != f->words[i];
+    CHECK(changed == 6u);
+    CHECK(module->file_size == f->file_size && !memcmp(module->file, f->file, f->file_size));
     return 0;
 }
 
@@ -85,7 +121,7 @@ static int check_discovery(const Fx* f, const RpxModule* module, const RpxPlan* 
     DrNativeSymbols symbols;
     DrDiscoveryStats stats;
     CHECK(dr_discover_image_functions(&input, &symbols, &stats));
-    CHECK(stats.branch_tables == 2 && stats.jump_tables == 1);
+    CHECK(stats.branch_tables == 2 && stats.jump_tables == 2);
     const DrNativeSymbol* branches = dr_native_symbol_at(&symbols, f->branch_switch + 28u);
     CHECK(branches && branches->kind == DR_NATIVE_BRANCH_TABLE && branches->size == 12u);
     branches = dr_native_symbol_at(&symbols, f->carry_switch + 32u);
@@ -97,6 +133,12 @@ static int check_discovery(const Fx* f, const RpxModule* module, const RpxPlan* 
     CHECK(function && function->size == f->table_switch - f->carry_switch);
     function = dr_native_symbol_at(&symbols, f->table_switch);
     CHECK(function && function->size == f->loop - f->table_switch);
+    function = dr_native_symbol_at(&symbols, f->stale_switch);
+    CHECK(function && function->kind == DR_NATIVE_FUNCTION && function->size == 64u);
+    function = dr_native_symbol_at(&symbols, f->stale_table);
+    CHECK(function && function->kind == DR_NATIVE_JUMP_TABLE && function->size == 12u);
+    function = dr_native_symbol_at(&symbols, f->other);
+    CHECK(function && function->kind == DR_NATIVE_FUNCTION && function->size == 8u);
     for (u32 i = 0; i < f->case_count; ++i) {
         function = dr_native_symbol_at(&symbols, FX_CASES + i * 8u);
         CHECK(function && function->kind == DR_NATIVE_FUNCTION && function->size == 8u);
@@ -184,7 +226,7 @@ int main(int argc, char** argv) {
     RpxModule module;
     RpxPlan plan;
     CHECK(fx_write(path, f.file, f.file_size) && rpx_module_load(&module, path) && rpx_plan_create(&plan, &module));
-    CHECK(!check_plan(&f, &module, &plan) && !check_discovery(&f, &module, &plan));
+    CHECK(!check_plan(&f, &module, &plan) && !check_link(&f, &module, &plan) && !check_discovery(&f, &module, &plan));
     CHECK(!check_patches(&f, &module));
     /* Data may be packed, code may not. */
     const size_t packed = read_be32(f.file + fx_header(FX_SEC_RELA_RODATA, 4)) + (f.data_reloc_count - 1u) * 12u;
@@ -220,6 +262,17 @@ int main(int argc, char** argv) {
             fprintf(stderr, "malformed input %zu was accepted\n", i);
             return 1;
         }
+    /* The displacement of a branch has 26 signed bits, the low two zero. */
+    const size_t call = text_reloc(&f, f.stale_call + 4u);
+    const u32 here = f.stale_call + 4u - FX_TEXT;
+    CHECK(refuses_word(path, &f, call + 4u, FX_SYM_DATA << 8 | 10u));
+    CHECK(refuses_word(path, &f, call + 8u, f.other - FX_TEXT + 2u));
+    CHECK(!refuses_word(path, &f, call + 8u, here + 0x01fffffcu) && refuses_word(path, &f, call + 8u, here + 0x02000000u));
+    CHECK(!refuses_word(path, &f, call + 8u, here - 0x02000000u) && refuses_word(path, &f, call + 8u, here - 0x02000004u));
+    /* An export is an address of this module, by its relocation too. */
+    const size_t export_rela = read_be32(f.file + fx_header(FX_SEC_RELA_FEXPORTS, 4));
+    CHECK(refuses_word(path, &f, export_rela + 4u, FX_SYM_ADD << 8 | 1u));
+    CHECK(refuses_word(path, &f, export_rela + 4u, FX_SYM_DATA << 8 | 1u));
     /* Random damage may or may not be valid; it must end in an answer. */
     u8* copy = malloc(f.file_size);
     CHECK(copy);

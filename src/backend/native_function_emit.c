@@ -947,7 +947,7 @@ static void emit_flat_function(FILE* out, const DrNativeSymbols* symbols, const 
                 emit_flat_import(out, in, relocation->operand, regs);
                 continue;
             }
-            if (relocation->kind == DR_NATIVE_LOADED24) {
+            if (relocation->kind == DR_NATIVE_LOADED) {
                 emit_flat_exit(out, in, regs);
                 continue;
             }
@@ -1018,8 +1018,11 @@ bool dr_emit_native_function(FILE* out, const DrNativeSymbols* symbols,
             if(relocation->helper && relocation->helper->kind<DR_NATIVE_SAVE_GPR)return false;
             if(emission->flat)return false; /* Resolved by the front end. */
             break;
-        case DR_NATIVE_IMPORT24: case DR_NATIVE_LOADED24:
+        case DR_NATIVE_IMPORT24:
             if(in->op!=PPC_OP_B || (in->raw&2u) || !emission->flat)return false;
+            break;
+        case DR_NATIVE_LOADED:
+            if(!emission->flat)return false;
             break;
         default:return false;
         }
@@ -1070,7 +1073,7 @@ bool dr_emit_native_function(FILE* out, const DrNativeSymbols* symbols,
         }
         if(next_relocation<relocation_count && relocations[next_relocation].address==in->address) {
             const DrNativeRelocation* relocation=relocations+next_relocation++;
-            if(relocation->kind==DR_NATIVE_REL24 || relocation->kind==DR_NATIVE_IMPORT24 || relocation->kind==DR_NATIVE_LOADED24) {
+            if(relocation->kind==DR_NATIVE_REL24 || relocation->kind==DR_NATIVE_IMPORT24 || relocation->kind==DR_NATIVE_LOADED) {
                 if(relocation->helper)include_spill_registers(&registers,relocation->helper);
                 if(i+1<count)leaders[i+1]|=BLOCK_START;
                 if(continuable && in->lk && !relocation->helper && i+1<count) {

@@ -101,6 +101,13 @@ separately and shares no layout with the ABI above, which it leaves unchanged.
 - Compile without FP contraction or fast-math. Results match `cpu/cpu.c`;
   FPSCR status bits are not updated.
 
+The relocations of a module decide what is compiled. A field in the file may hold
+anything, so `rpx_module_link` first writes every relocation to the module's own
+symbols at the link addresses; a branch that cannot reach stops the build. Words
+and fields that only the loader knows come from the loaded image: an operand, or
+the interpreter for a whole word. A host that loads a module at its link
+addresses has to apply the same relocations to guest memory.
+
 Discovery reads code pointers from relocations and recovers the Green Hills
 switch, a run of branches behind its `bctr`, and the shared runs that restore
 registers through r11, which functions enter by a tail branch. `rpx_plan_create` also gives a

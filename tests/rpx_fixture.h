@@ -37,13 +37,15 @@ enum { FX_MAX_WORDS = 4096, FX_MAX_CASES = 800, FX_MAX_RELOCS = 1000 };
 
 enum { FX_SYM_TEXT = 1, FX_SYM_RODATA, FX_SYM_DATA, FX_SYM_ADD, FX_SYM_VALUE, FX_SYM_ABSENT, FX_SYM_OPTIONAL, FX_SYM_COUNT };
 enum { FX_SEC_NAMES = 1, FX_SEC_TEXT, FX_SEC_RODATA, FX_SEC_DATA, FX_SEC_BSS, FX_SEC_FEXPORTS, FX_SEC_DEXPORTS,
-       FX_SEC_FIMPORT, FX_SEC_DIMPORT, FX_SEC_SYMTAB, FX_SEC_STRTAB, FX_SEC_RELA_TEXT, FX_SEC_RELA_RODATA, FX_SEC_COUNT };
+       FX_SEC_FIMPORT, FX_SEC_DIMPORT, FX_SEC_SYMTAB, FX_SEC_STRTAB, FX_SEC_RELA_TEXT, FX_SEC_RELA_RODATA,
+       FX_SEC_RELA_FEXPORTS, FX_SEC_COUNT };
 
 typedef struct { u32 address, symbol, kind; s32 addend; } FxReloc;
 typedef struct {
     u32 main, leaf, branch_switch, carry_switch, table_switch, loop, indirect, atomic, spr, call_import, tail_import, trap, clear,
         fallthrough, optional, poll, restore, restore_tail, thunk;
-    u32 jump_table, case_table;
+    u32 other, stale_call, stale_tail, stale_field, stale_switch, stale_table, loaded_word;
+    u32 case_table;
     u32 words[FX_MAX_WORDS];
     u32 word_count;
     u32 cases[FX_MAX_CASES];
@@ -67,6 +69,17 @@ static inline void fx_field(Fx* f, u32 word, u32 symbol, u32 kind, u32 offset) {
 static inline void fx_import(Fx* f, u32 word) {
     f->text_relocs[f->text_reloc_count++] = (FxReloc){fx_pc(f), FX_SYM_ADD, 10, 0};
     fx_put(f, word);
+}
+
+/* A branch whose relocation says where it goes. */
+static inline void fx_branch(Fx* f, u32 word, u32 target) {
+    f->text_relocs[f->text_reloc_count++] = (FxReloc){fx_pc(f), FX_SYM_TEXT, 10, (s32)(target - FX_TEXT)};
+    fx_put(f, word);
+}
+/* A function behind a word that is no code. */
+static inline u32 fx_start(Fx* f) {
+    fx_put(f, 0);
+    return fx_pc(f);
 }
 
 /* Every form in which a target is also a source, for each instruction that
@@ -278,6 +291,28 @@ static void fx_branch_switch(Fx* f, bool carry) {
     }
 }
 
+/* A switch over a table of addresses in read-only data. The words of a stale
+ * table all name the default case; its relocations name the right ones. */
+static void fx_table_switch(Fx* f, bool stale) {
+    const u32 table = FX_RODATA + f->rodata_count * 4u, blocks = fx_pc(f) + 8u * 4u;
+    fx_put(f, FX_D(10, 0, 3, 2));
+    fx_put(f, FX_BC(12, 1, fx_pc(f), blocks + 6u * 4u));
+    fx_field(f, FX_D(15, 4, 0, FX_HA(table)), FX_SYM_RODATA, 6, table - FX_RODATA);
+    fx_put(f, FX_X(21, 3, 0, 2, 0, 0) | 29u << 1);
+    fx_field(f, FX_D(14, 4, 4, FX_LO(table)), FX_SYM_RODATA, 4, table - FX_RODATA);
+    fx_put(f, FX_X(31, 4, 4, 0, 23, 0));
+    fx_put(f, FX_MTSPR(9, 4));
+    fx_put(f, FX_BCTR);
+    for (u32 i = 0; i < 4; ++i) {
+        if (i < 3) {
+            f->data_relocs[f->data_reloc_count++] = (FxReloc){table + 4u * i, FX_SYM_TEXT, 1, (s32)(fx_pc(f) - FX_TEXT)};
+            f->rodata[f->rodata_count++] = stale ? blocks + 6u * 4u : fx_pc(f);
+        }
+        fx_put(f, FX_LI(3, 11u + 10u * i));
+        fx_put(f, FX_BLR);
+    }
+}
+
 static inline void fx_code(Fx* f) {
     /* Addresses of the later pieces first: the sizes below are fixed. */
     f->leaf = FX_TEXT + 0x80u;
@@ -304,26 +339,8 @@ static inline void fx_code(Fx* f) {
     fx_put(f, FX_BLR);
     fx_branch_switch(f, false);
     fx_branch_switch(f, true);
-    /* A table of addresses in read-only data. */
     f->table_switch = fx_pc(f);
-    f->jump_table = FX_RODATA;
-    const u32 blocks = f->table_switch + 8u * 4u;
-    fx_put(f, FX_D(10, 0, 3, 2));
-    fx_put(f, FX_BC(12, 1, fx_pc(f), blocks + 6u * 4u));
-    fx_field(f, FX_D(15, 4, 0, FX_HA(FX_RODATA)), FX_SYM_RODATA, 6, 0);
-    fx_put(f, FX_X(21, 3, 0, 2, 0, 0) | 29u << 1);
-    fx_field(f, FX_D(14, 4, 4, FX_LO(FX_RODATA)), FX_SYM_RODATA, 4, 0);
-    fx_put(f, FX_X(31, 4, 4, 0, 23, 0));
-    fx_put(f, FX_MTSPR(9, 4));
-    fx_put(f, FX_BCTR);
-    for (u32 i = 0; i < 4; ++i) {
-        if (i < 3)
-            f->data_relocs[f->data_reloc_count++] = (FxReloc){FX_RODATA + 4u * i, FX_SYM_TEXT, 1, (s32)(fx_pc(f) - FX_TEXT)};
-        if (i < 3)
-            f->rodata[f->rodata_count++] = fx_pc(f);
-        fx_put(f, FX_LI(3, 11u + 10u * i));
-        fx_put(f, FX_BLR);
-    }
+    fx_table_switch(f, false);
     f->loop = fx_pc(f);
     fx_put(f, FX_LI(3, 0));
     fx_put(f, FX_D(14, 3, 3, 1));
@@ -370,9 +387,10 @@ static inline void fx_code(Fx* f) {
     f->fallthrough = fx_pc(f);
     fx_put(f, FX_BL(fx_pc(f), f->leaf));                                /* clobbers lr */
     fx_put(f, FX_BLR);
-    /* A weak function that nothing defines: a branch the loader sets. */
+    /* A weak function that nothing defines: a branch the loader sets. The
+     * linker may leave an address in the field; the loaded value is zero. */
     f->optional = fx_pc(f);
-    fx_field(f, FX_D(15, 4, 0, 0), FX_SYM_OPTIONAL, 6, 0);
+    fx_field(f, FX_D(15, 4, 0, 0xc000), FX_SYM_OPTIONAL, 6, 0);
     fx_field(f, FX_D(14, 4, 4, 0), FX_SYM_OPTIONAL, 4, 0);
     f->text_relocs[f->text_reloc_count++] = (FxReloc){fx_pc(f), FX_SYM_OPTIONAL, 10, 0};
     fx_put(f, 0x48000001u);
@@ -403,6 +421,34 @@ static inline void fx_code(Fx* f) {
     fx_put(f, FX_LI(30, 1));
     fx_put(f, FX_LI(31, 2));
     fx_put(f, FX_B(fx_pc(f), f->restore + 4u));
+    /* Fields that disagree with their relocations. With explicit addends the
+     * value is S+A or S+A-P alone; the old content of the field is no input. */
+    f->other = fx_start(f);
+    fx_put(f, FX_D(14, 3, 3, 50));
+    fx_put(f, FX_BLR);
+    f->stale_call = fx_start(f);
+    fx_put(f, FX_MFSPR(30, 8));
+    fx_branch(f, FX_BL(fx_pc(f), f->leaf), f->other);
+    fx_put(f, FX_D(14, 3, 3, 1));
+    fx_put(f, FX_MTSPR(8, 30));
+    fx_put(f, FX_BLR);
+    f->stale_tail = fx_start(f);
+    fx_branch(f, FX_B(fx_pc(f), f->leaf), f->other);
+    f->stale_field = fx_start(f);
+    fx_field(f, FX_D(15, 4, 0, 0x7777), FX_SYM_DATA, 6, 0x9234);
+    fx_field(f, FX_D(14, 4, 4, 0x1111), FX_SYM_DATA, 4, 0x9234);
+    fx_field(f, FX_D(15, 5, 0, 0x7777), FX_SYM_DATA, 5, 0x9234);
+    fx_field(f, FX_D(24, 5, 5, 0x1111), FX_SYM_DATA, 4, 0x9234);
+    fx_put(f, FX_BLR);
+    f->stale_switch = fx_start(f);
+    f->stale_table = FX_RODATA + f->rodata_count * 4u;
+    fx_table_switch(f, true);
+    /* An address in the place of an instruction: addi r3,r3,1 as linked. */
+    f->loaded_word = fx_start(f);
+    fx_put(f, FX_D(24, 0, 0, 0));
+    f->text_relocs[f->text_reloc_count++] = (FxReloc){fx_pc(f), FX_SYM_TEXT, 1, (s32)(0x38630001u - FX_TEXT)};
+    fx_put(f, 0x38630001u);
+    fx_put(f, FX_BLR);
     while (fx_pc(f) < FX_CASES)
         fx_put(f, 0);
 }
@@ -435,7 +481,7 @@ static inline void fx_build(Fx* f) {
     u32 names[FX_SEC_COUNT] = {0};
     static const char* const section_names[FX_SEC_COUNT] = {
         "", ".shstrtab", ".text", ".rodata", ".data", ".bss", ".fexports", ".dexports", ".fimport_testlib",
-        ".dimport_testlib", ".symtab", ".strtab", ".rela.text", ".rela.rodata"};
+        ".dimport_testlib", ".symtab", ".strtab", ".rela.text", ".rela.rodata", ".rela.fexports"};
     for (unsigned i = 0; i < FX_SEC_COUNT; ++i)
         names[i] = fx_name(&data[FX_SEC_NAMES], section_names[i]);
     for (u32 i = 0; i < f->word_count; ++i)
@@ -450,7 +496,7 @@ static inline void fx_build(Fx* f) {
     FxBuffer* e = &data[FX_SEC_FEXPORTS];
     fx_be32(e, 2); fx_be32(e, 0);
     fx_be32(e, f->main); fx_be32(e, 24);
-    fx_be32(e, f->loop); fx_be32(e, 29);
+    fx_be32(e, f->main); fx_be32(e, 29); /* its relocation says loop */
     fx_name(e, "main"); fx_name(e, "loop");
     e = &data[FX_SEC_DEXPORTS];
     fx_be32(e, 1); fx_be32(e, 0); fx_be32(e, FX_DATA); fx_be32(e, 16);
@@ -472,6 +518,8 @@ static inline void fx_build(Fx* f) {
     }
     fx_relocs(&data[FX_SEC_RELA_TEXT], f->text_relocs, f->text_reloc_count);
     fx_relocs(&data[FX_SEC_RELA_RODATA], f->data_relocs, f->data_reloc_count);
+    const FxReloc loop = {0xc0000010u, FX_SYM_TEXT, 1, (s32)(f->loop - FX_TEXT)};
+    fx_relocs(&data[FX_SEC_RELA_FEXPORTS], &loop, 1);
 
     static const struct { u32 type, flags, address, link, info; } sections[FX_SEC_COUNT] = {
         [FX_SEC_NAMES] = {3, 0, 0, 0, 0},
@@ -487,6 +535,7 @@ static inline void fx_build(Fx* f) {
         [FX_SEC_STRTAB] = {3, 0, 0, 0, 0},
         [FX_SEC_RELA_TEXT] = {4, 0, 0, FX_SEC_SYMTAB, FX_SEC_TEXT},
         [FX_SEC_RELA_RODATA] = {4, 0, 0, FX_SEC_SYMTAB, FX_SEC_RODATA},
+        [FX_SEC_RELA_FEXPORTS] = {4, 0, 0, FX_SEC_SYMTAB, FX_SEC_FEXPORTS},
     };
     static const u8 ident[16] = {0x7f, 'E', 'L', 'F', 1, 2, 1};
     fx_bytes(&file, ident, 16);
