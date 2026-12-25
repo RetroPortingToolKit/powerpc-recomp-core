@@ -43,6 +43,12 @@ typedef struct {
     bool flat;
     size_t index;
     const char* symbol_suffix;
+    /* Flat ABI: per symbol, the gate of the entry that holds it. An inlined
+     * register save or restore tests the gate of the helper it replaces. */
+    const size_t* symbol_gates;
+    /* Flat ABI: every instruction is an interior entry point, for code that is
+     * entered anywhere. */
+    bool enter_anywhere;
 } DrNativeEmission;
 
 /* Emit one host function. The caller writes the ABI include and supplies

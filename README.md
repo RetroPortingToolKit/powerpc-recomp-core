@@ -95,7 +95,9 @@ separately and shares no layout with the ABI above, which it leaves unchanged.
   writers. Do not compile bodies with link-time optimisation, and give every
   slice a finite `deadline`.
 - Each entry has a gate byte. Setting it diverts direct calls as well, so a
-  redirect or an invalidated function needs no change to generated code.
+  redirect or an invalidated function needs no change to generated code. A run
+  of register save or restore helpers is an entry as well: callers inline it and
+  test its gate first.
 - `native_module.h` binds the shards to one `DrNativeModule`: entries, gates,
   imports, exports and, with `--relocatable`, operands and the load bias.
 - Compile without FP contraction or fast-math. Results match `cpu/cpu.c`;

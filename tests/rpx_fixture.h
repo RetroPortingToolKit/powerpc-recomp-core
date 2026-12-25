@@ -45,6 +45,7 @@ typedef struct {
     u32 main, leaf, branch_switch, carry_switch, table_switch, loop, indirect, atomic, spr, call_import, tail_import, trap, clear,
         fallthrough, optional, poll, restore, restore_tail, thunk;
     u32 other, stale_call, stale_tail, stale_field, stale_switch, stale_table, loaded_word;
+    u32 save_gpr, rest_gpr, save_fpr, rest_fpr, spill, spill_tail;
     u32 case_table;
     u32 words[FX_MAX_WORDS];
     u32 word_count;
@@ -313,6 +314,18 @@ static void fx_table_switch(Fx* f, bool stale) {
     }
 }
 
+/* CodeWarrior's register save and restore helpers: a run of stores or loads of
+ * r14-r31 or f14-f31 below r11 that is entered at the first register needed. */
+static inline u32 fx_helpers(Fx* f, u32 opcode, u32 stride) {
+    const u32 start = fx_start(f);
+    for (u32 n = 14; n < 32; ++n)
+        fx_put(f, FX_D(opcode, n, 11, 0u - (32u - n) * stride));
+    fx_put(f, FX_BLR);
+    return start;
+}
+/* The entry of a run for register n. */
+static inline u32 fx_helper(u32 run, u32 n) { return run + (n - 14u) * 4u; }
+
 static inline void fx_code(Fx* f) {
     /* Addresses of the later pieces first: the sizes below are fixed. */
     f->leaf = FX_TEXT + 0x80u;
@@ -449,6 +462,39 @@ static inline void fx_code(Fx* f) {
     f->text_relocs[f->text_reloc_count++] = (FxReloc){fx_pc(f), FX_SYM_TEXT, 1, (s32)(0x38630001u - FX_TEXT)};
     fx_put(f, 0x38630001u);
     fx_put(f, FX_BLR);
+    f->save_gpr = fx_helpers(f, 36, 4);
+    f->rest_gpr = fx_helpers(f, 32, 4);
+    f->save_fpr = fx_helpers(f, 54, 8);
+    f->rest_fpr = fx_helpers(f, 50, 8);
+    /* Keeps r29-r31 and f30-f31 over a call of an import. */
+    f->spill = fx_start(f);
+    fx_put(f, FX_MFSPR(0, 8));
+    fx_put(f, FX_D(14, 11, 1, 0));
+    fx_put(f, FX_D(36, 0, 11, 4));
+    fx_put(f, FX_BL(fx_pc(f), fx_helper(f->save_gpr, 29)));
+    fx_put(f, FX_D(14, 11, 1, 0u - 32u));
+    fx_put(f, FX_BL(fx_pc(f), fx_helper(f->save_fpr, 30)));
+    fx_put(f, FX_LI(29, 1));
+    fx_put(f, FX_LI(30, 2));
+    fx_put(f, FX_LI(31, 3));
+    fx_put(f, FX_X(63, 30, 0, 1, 72, 0));                               /* fmr f30,f1 */
+    fx_put(f, FX_X(63, 31, 0, 1, 72, 0));
+    fx_import(f, 0x48000001u);
+    fx_put(f, FX_D(14, 11, 1, 0u - 32u));
+    fx_put(f, FX_BL(fx_pc(f), fx_helper(f->rest_fpr, 30)));
+    fx_put(f, FX_D(14, 11, 1, 0));
+    fx_put(f, FX_BL(fx_pc(f), fx_helper(f->rest_gpr, 29)));
+    fx_put(f, FX_D(32, 0, 11, 4));
+    fx_put(f, FX_MTSPR(8, 0));
+    fx_put(f, FX_BLR);
+    /* The same for r30 and r31, leaving through the helper. */
+    f->spill_tail = fx_start(f);
+    fx_put(f, FX_MFSPR(12, 8));
+    fx_put(f, FX_D(14, 11, 1, 0));
+    fx_put(f, FX_BL(fx_pc(f), fx_helper(f->save_gpr, 30)));
+    fx_put(f, FX_LI(30, 9));
+    fx_put(f, FX_MTSPR(8, 12));
+    fx_put(f, FX_B(fx_pc(f), fx_helper(f->rest_gpr, 30)));
     while (fx_pc(f) < FX_CASES)
         fx_put(f, 0);
 }

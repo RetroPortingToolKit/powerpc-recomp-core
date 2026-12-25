@@ -147,6 +147,11 @@ static int check_discovery(const Fx* f, const RpxModule* module, const RpxPlan* 
     CHECK(function && function->kind == DR_NATIVE_FUNCTION && function->size == 4u);
     function = dr_native_symbol_at(&symbols, f->restore + 4u);
     CHECK(function && function->kind == DR_NATIVE_FUNCTION && function->size == 24u);
+    CHECK(stats.helpers == 4);
+    function = dr_native_symbol_at(&symbols, f->save_gpr);
+    CHECK(function && function->kind == DR_NATIVE_SAVE_GPR && function->size == 76u);
+    function = dr_native_symbol_at(&symbols, fx_helper(f->rest_fpr, 30));
+    CHECK(function && function->kind == DR_NATIVE_RESTORE_FPR && function->first_register == 30u && !function->size);
     /* The linked word of a branch the loader sets is no call of its own site. */
     CHECK(!dr_native_symbol_at(&symbols, loaded));
     function = dr_native_symbol_at(&symbols, f->optional);

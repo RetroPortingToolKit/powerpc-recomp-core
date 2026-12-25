@@ -740,10 +740,6 @@ static void emit_call_return_check(FILE* out,u32 site) {
 
 static void emit_transfer(FILE* out, const PPCInst* in, DrNativeTransfer edge,
                           const DrNativeEmission* emission, const NativeRegisters* regs) {
-    if (regs->flat) {
-        emit_flat_transfer(out, in, edge, emission, regs);
-        return;
-    }
     if(edge.kind==DR_NATIVE_SAVE_RESTORE && fpr_helper(edge.symbol))emit_fp_check(out,in,regs);
     const bool conditional = in->op != PPC_OP_B && in->bo != 20u;
     const bool indirect = edge.kind == DR_NATIVE_BRANCH_INDIRECT || edge.kind == DR_NATIVE_CALL_INDIRECT;
@@ -956,7 +952,7 @@ static void emit_flat_function(FILE* out, const DrNativeSymbols* symbols, const 
         if (edge.kind == DR_NATIVE_STRAIGHT_LINE)
             emit_body(out, in, NATIVE_FLAT, regs, relocation);
         else
-            emit_flat_transfer(out, in, edge, emission, regs);
+            emit_flat_transfer(out, in, symbols, edge, emission, regs);
     }
     /* Falling off the end continues at the next guest address. */
     regs->dirty = UINT64_MAX;
@@ -1096,6 +1092,14 @@ bool dr_emit_native_function(FILE* out, const DrNativeSymbols* symbols,
             points[point_count++] = in->address + 4u;
         }
         if (emission->flat) {
+            if (edge.kind == DR_NATIVE_SAVE_RESTORE && !emission->symbol_gates) {
+                free(points);
+                free(leaders);
+                return false;
+            }
+            /* A gated helper runs outside this body and returns behind the call. */
+            if (edge.kind == DR_NATIVE_SAVE_RESTORE && in->lk && i+1 < count)
+                leaders[i+1] |= BRANCH_TARGET | ENTRY_POINT;
             /* Every place that can call service can also be entered. */
             if (edge.kind == DR_NATIVE_BRANCH_LOCAL && edge.local_back_edge)
                 leaders[(edge.target-function->address)/4u] |= ENTRY_POINT;
@@ -1107,6 +1111,8 @@ bool dr_emit_native_function(FILE* out, const DrNativeSymbols* symbols,
     if (emission->flat) {
         /* The start too: there the gate and the deadline are not tested. */
         leaders[0] |= BRANCH_TARGET | ENTRY_POINT;
+        for (u32 i = 0; emission->enter_anywhere && i < count; ++i)
+            leaders[i] |= BLOCK_START | BRANCH_TARGET | ENTRY_POINT;
         point_count=0;
         for (u32 i = 0; i < count; ++i)
             if (leaders[i] & ENTRY_POINT)

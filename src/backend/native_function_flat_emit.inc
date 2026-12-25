@@ -377,7 +377,7 @@ static void emit_flat_import(FILE* out, const PPCInst* in, u32 import, const Nat
     emit_flat_call(out, in, callee, regs);
 }
 
-static void emit_flat_transfer(FILE* out, const PPCInst* in, DrNativeTransfer edge,
+static void emit_flat_transfer(FILE* out, const PPCInst* in, const DrNativeSymbols* symbols, DrNativeTransfer edge,
                                const DrNativeEmission* emission, const NativeRegisters* regs) {
     if (edge.kind == DR_NATIVE_SAVE_RESTORE && fpr_helper(edge.symbol))
         emit_fp_check(out, in, regs);
@@ -412,6 +412,11 @@ static void emit_flat_transfer(FILE* out, const PPCInst* in, DrNativeTransfer ed
         emit_flat_return(out, regs);
         break;
     case DR_NATIVE_SAVE_RESTORE:
+        /* A gated helper runs where the host has it, from the base loop. */
+        fprintf(out, "    if (DR_NATIVE_UNLIKELY(DR_NATIVE_GATE(%zu))) {\n",
+                emission->symbol_gates[edge.symbol - symbols->entries]);
+        emit_flat_publish(out, regs, 0);
+        fprintf(out, "    cpu->state.pc = DR_NATIVE_GUEST_PC(0x%08Xu);\n    return;\n    }\n", edge.target);
         emit_flat_at(out, in->address);
         emit_save_restore(out, edge.symbol, NATIVE_FLAT, true);
         if (!in->lk)

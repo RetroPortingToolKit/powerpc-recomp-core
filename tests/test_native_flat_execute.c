@@ -74,6 +74,9 @@ static unsigned services, diverted, interpreted, imported, system_calls;
 static u32 service_pc, operation_pc, wpar;
 static u64 operation_work;
 static int leave_after_import;
+static u8* gate_in_import;
+static u32 redirected = 1u; /* no instruction has this address */
+static unsigned redirects;
 
 #if DR_NATIVE_CHECKED
 static unsigned char code_memory[CODE_SIZE], data_memory[DATA_SIZE];
@@ -149,6 +152,8 @@ static void host_add(DrNativeCpu* cpu, u8* mem) {
     if (cpu->state.pc != HOST_ADD)
         abort();
     cpu->state.gpr[3] += 100u;
+    if (gate_in_import)
+        *gate_in_import = 1;
     cpu->state.pc = cpu->state.lr | (leave_after_import ? DR_NATIVE_LEAVE : 0u);
     leave_after_import = 0;
 }
@@ -208,6 +213,13 @@ static void run(DrNativeCpu* cpu) {
             host_add(cpu, window);
             continue;
         }
+        if (pc == redirected) {
+            /* The replacement leaves 77 in the registers that were asked for. */
+            ++redirects;
+            cpu->state.gpr[29] = cpu->state.gpr[30] = cpu->state.gpr[31] = 0x77u;
+            cpu->state.pc = cpu->state.lr;
+            continue;
+        }
         const DrNativeFunction linked = dr_native_linked(cpu, pc);
         if (linked != dr_native_leave) {
             linked(cpu, window);
@@ -215,7 +227,8 @@ static void run(DrNativeCpu* cpu) {
                 continue;
         }
         const DrNativeEntry* entry = entry_containing(pc);
-        const DrNativeContinuations* c = entry ? entry->continuations : NULL;
+        /* A gated entry runs as it is in memory. */
+        const DrNativeContinuations* c = entry && !module->gates[entry - module->entries] ? entry->continuations : NULL;
         bool entered = false;
         for (size_t i = 0; c && i < c->count && !entered; ++i)
             if (c->points[i] + FLAT_BIAS == pc) {
@@ -245,7 +258,7 @@ static DrNativeCpu start(u32 function) {
     cpu.state.gpr[1] = STACK;
     cpu.state.msr = 0x2000u;
     cpu.state.spr[287] = PPC_ESPRESSO_PVR;
-    services = diverted = interpreted = imported = system_calls = 0;
+    services = diverted = interpreted = imported = system_calls = redirects = 0;
     return cpu;
 }
 
@@ -261,6 +274,97 @@ static void* write_flag(void* target) {
     /* One byte: a host that reads a word in pieces sees 0 or 1, never a part. */
     ((volatile unsigned char*)target)[3] = 1;
     return NULL;
+}
+
+static DrNativeCpu start_spill(u32 function) {
+    DrNativeCpu cpu = start(function);
+    cpu.state.gpr[3] = 5;
+    cpu.state.gpr[29] = 0x29u;
+    cpu.state.gpr[30] = 0x30u;
+    cpu.state.gpr[31] = 0x31u;
+    cpu.state.fpr[1] = 8.0;
+    cpu.state.fpr[30] = 1.5;
+    cpu.state.fpr[31] = -2.25;
+    return cpu;
+}
+
+static bool spilled(const DrNativeCpu* cpu, u32 r29, f64 f30) {
+    return cpu->state.gpr[29] == r29 && cpu->state.gpr[30] == 0x30u && cpu->state.gpr[31] == 0x31u &&
+           cpu->state.fpr[30] == f30 && cpu->state.fpr[31] == -2.25 && cpu->state.gpr[1] == STACK;
+}
+
+/* A branch to a save or restore helper is an ordinary branch (PowerPC UISA,
+ * I-form): the machine executes whatever stands at its target. So a change of
+ * the helper, or a redirect of it, holds for every caller although compiled
+ * callers contain the helper. The host announces both with the gate. Work is
+ * the count of the instructions that the machine would execute. */
+static int helpers(void) {
+    u8* gates[4];
+    const u32 runs[4] = {fx.save_gpr, fx.rest_gpr, fx.save_fpr, fx.rest_fpr};
+    for (unsigned i = 0; i < 4; ++i) {
+        const DrNativeEntry* entry = entry_containing(fx_helper(runs[i], 29) + FLAT_BIAS);
+        CHECK(entry && entry->address == runs[i] && entry->size == 76u);
+        gates[i] = &module->gates[entry - module->entries];
+    }
+    DrNativeCpu cpu = start_spill(fx.spill);
+    run(&cpu);
+    CHECK(spilled(&cpu, 0x29u, 1.5) && cpu.state.gpr[3] == 105u && cpu.work == 33u && !interpreted);
+    CHECK(guest_read(STACK - 12u, 4) == 0x29u && guest_read(STACK - 48u, 8) == 0x3ff8000000000000ull);
+    cpu = start_spill(fx.spill_tail);
+    run(&cpu);
+    CHECK(spilled(&cpu, 0x29u, 1.5) && cpu.work == 12u && !interpreted);
+    /* Entered at any register from outside compiled code. */
+    guest_write(STACK - 12u, 0, 4);
+    cpu = start_spill(fx_helper(fx.save_gpr, 29));
+    cpu.state.gpr[11] = STACK;
+    run(&cpu);
+    CHECK(guest_read(STACK - 12u, 4) == 0x29u && cpu.work == 4u && !interpreted);
+
+    /* A changed instruction: r3 is saved in the place of r29. Only the helper
+     * leaves compiled code. */
+    const u32 save29 = fx_helper(fx.save_gpr, 29) + FLAT_BIAS, save30 = fx_helper(fx.save_fpr, 30) + FLAT_BIAS;
+    const u32 gpr_word = (u32)guest_read(save29, 4), fpr_word = (u32)guest_read(save30, 4);
+    guest_write(save29, FX_D(36, 3, 11, 0u - 12u), 4);
+    *gates[0] = 1;
+    cpu = start_spill(fx.spill);
+    run(&cpu);
+    CHECK(spilled(&cpu, 5u, 1.5) && cpu.state.gpr[3] == 105u && cpu.work == 33u && interpreted == 4u);
+    guest_write(save29, gpr_word, 4);
+    *gates[0] = 0;
+    /* f1 in the place of f30. */
+    guest_write(save30, FX_D(54, 1, 11, 0u - 16u), 4);
+    *gates[2] = 1;
+    cpu = start_spill(fx.spill);
+    run(&cpu);
+    CHECK(spilled(&cpu, 0x29u, 8.0) && cpu.work == 33u && interpreted == 3u);
+    guest_write(save30, fpr_word, 4);
+    *gates[2] = 0;
+
+    /* A redirect, for a call and for a branch that leaves the function. */
+    *gates[1] = 1;
+    redirected = fx_helper(fx.rest_gpr, 29) + FLAT_BIAS;
+    cpu = start_spill(fx.spill);
+    run(&cpu);
+    CHECK(redirects == 1 && cpu.state.gpr[29] == 0x77u && cpu.state.gpr[31] == 0x77u && cpu.state.gpr[1] == STACK &&
+          cpu.state.fpr[30] == 1.5 && cpu.work == 29u && !interpreted);
+    redirected = fx_helper(fx.rest_gpr, 30) + FLAT_BIAS;
+    cpu = start_spill(fx.spill_tail);
+    run(&cpu);
+    CHECK(redirects == 1 && cpu.state.gpr[30] == 0x77u && cpu.work == 9u && !interpreted);
+    /* A redirect that appears while the caller is live. */
+    *gates[1] = 0;
+    gate_in_import = gates[1];
+    redirected = fx_helper(fx.rest_gpr, 29) + FLAT_BIAS;
+    cpu = start_spill(fx.spill);
+    run(&cpu);
+    CHECK(redirects == 1 && cpu.state.gpr[29] == 0x77u && cpu.work == 29u && !interpreted);
+    gate_in_import = NULL;
+    redirected = 1u;
+    *gates[1] = 0;
+    cpu = start_spill(fx.spill);
+    run(&cpu);
+    CHECK(spilled(&cpu, 0x29u, 1.5) && cpu.work == 33u && !interpreted);
+    return 0;
 }
 
 static int control(void) {
@@ -663,7 +767,7 @@ int main(int argc, char** argv) {
     CHECK(module->abi == DR_NATIVE_FLAT_ABI_VERSION && module->entry == fx.main && !strcmp(module->name, "fixture"));
     CHECK(module->export_count == 3 && !strcmp(module->exports[1].name, "loop") && module->exports[1].address == fx.loop);
     CHECK(load_module(argv[1]) && dr_native_links_bind_module(links, module));
-    CHECK(!control());
+    CHECK(!control() && !helpers());
     unsigned left = 0, failed = 0, hardware = 0;
     CHECK(!compare_corpus(&hardware) && hardware == INTEGER_CORPUS_SIZE);
     unsigned long long compared = 0;

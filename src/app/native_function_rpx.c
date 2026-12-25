@@ -30,6 +30,7 @@ typedef struct {
     const char* name;
     char suffix[80];
     bool relocatable;
+    size_t* gates; /* per symbol, the entry that holds it */
 } Rpx;
 
 static u64 digest(const u8* bytes, u32 size) {
@@ -206,6 +207,25 @@ static size_t lower_target(const Rpx* rpx, u32 address) {
     return first;
 }
 
+/* Functions, and the runs of register save and restore helpers: callers inline
+ * those, and enter the run itself once the host has set its gate. The labels
+ * inside a run have no size of their own. */
+static bool has_entry(const DrNativeSymbol* s) {
+    return s->kind == DR_NATIVE_FUNCTION || (s->kind >= DR_NATIVE_SAVE_GPR && s->size);
+}
+
+static bool number_entries(Rpx* rpx) {
+    rpx->gates = calloc(rpx->symbols.count + 1u, sizeof(*rpx->gates));
+    if (!rpx->gates)
+        return false;
+    size_t entries = 0;
+    for (size_t i = 0; i < rpx->symbols.count; ++i) {
+        entries += has_entry(&rpx->symbols.entries[i]);
+        rpx->gates[i] = entries ? entries - 1u : 0u;
+    }
+    return true;
+}
+
 static bool emit_functions(const Rpx* rpx, const char* directory, FILE* manifest, FILE* catalog,
                            size_t* functions, unsigned* shards) {
     FILE* shard = NULL;
@@ -213,7 +233,7 @@ static bool emit_functions(const Rpx* rpx, const char* directory, FILE* manifest
     bool ok = true;
     for (size_t i = 0; i < rpx->symbols.count && ok; ++i) {
         const DrNativeSymbol* s = &rpx->symbols.entries[i];
-        if (s->kind != DR_NATIVE_FUNCTION)
+        if (!has_entry(s))
             continue;
         if (!shard || words >= SHARD_WORDS) {
             char name[32];
@@ -237,10 +257,14 @@ static bool emit_functions(const Rpx* rpx, const char* directory, FILE* manifest
             .target_count = lower_target(rpx, s->address + s->size) - target,
             .relocations = rpx->fields + field,
             .relocation_count = lower_field(rpx, s->address + s->size) - field,
-            .flat = true, .index = *functions, .symbol_suffix = rpx->suffix,
+            .flat = true, .index = rpx->gates[i], .symbol_suffix = rpx->suffix,
+            .symbol_gates = rpx->gates, .enter_anywhere = s->kind != DR_NATIVE_FUNCTION,
         };
         const u8* code = image_bytes(&rpx->module, s->address, s->size);
-        ok = code && dr_emit_native_function_bytes(shard, &rpx->symbols, s, code, &emission);
+        const DrNativeSymbol body = {s->address, s->size, DR_NATIVE_FUNCTION, 0};
+        /* An inlined helper has its instructions built in; no field may move. */
+        ok = code && (s->kind == DR_NATIVE_FUNCTION || !emission.relocation_count) &&
+             dr_emit_native_function_bytes(shard, &rpx->symbols, &body, code, &emission);
         if (!ok)
             fprintf(stderr, "cannot emit native function %08X\n", s->address);
         words += s->size / 4u;
@@ -255,7 +279,7 @@ static void write_catalog(FILE* out, const Rpx* rpx, size_t functions) {
     fputs("\nstatic const DrNativeEntry entries[] = {\n", out);
     for (size_t i = 0; i < rpx->symbols.count; ++i) {
         const DrNativeSymbol* f = &rpx->symbols.entries[i];
-        if (f->kind == DR_NATIVE_FUNCTION)
+        if (has_entry(f))
             fprintf(out, "    {0x%08Xu, dr_native_%08X%s, %uu, 0x%016llXull, &dr_native_continuations_%08X%s},\n",
                     f->address, f->address, s, f->size,
                     (unsigned long long)digest(image_bytes(&rpx->module, f->address, f->size), f->size), f->address, s);
@@ -356,16 +380,18 @@ int dr_native_function_rpx_main(int argc, char** argv) {
     unsigned shards = 0;
     const bool ok = rpx_module_load(&rpx.module, argv[2]) && rpx_plan_create(&rpx.plan, &rpx.module) &&
                     rpx_module_link(&rpx.module, &rpx.plan) && discover(&rpx, &stats) &&
-                    collect_targets(&rpx) && collect_fields(&rpx) && make_dir_tree(argv[4]) &&
+                    collect_targets(&rpx) && collect_fields(&rpx) && number_entries(&rpx) && make_dir_tree(argv[4]) &&
                     emit_module(&rpx, argv[4], &functions, &shards);
     if (ok)
-        printf("%s: %zu functions in %u sources, %zu jump tables, %zu branch tables, %zu switch targets, "
+        printf("%s: %zu functions and %zu register helpers in %u sources, "
+               "%zu jump tables, %zu branch tables, %zu switch targets, "
                "%u imports, %zu operands; %u of %u text bytes covered\n",
-               rpx.name, functions, shards, stats.jump_tables, stats.branch_tables, rpx.target_count,
+               rpx.name, functions - stats.helpers, stats.helpers, shards, stats.jump_tables, stats.branch_tables, rpx.target_count,
                rpx.plan.import_count, rpx.operand_count, stats.covered_bytes, stats.text_bytes);
     dr_ppc_set_unit_cycles(false);
     free(rpx.targets);
     free(rpx.fields);
+    free(rpx.gates);
     dr_native_symbols_free(&rpx.symbols);
     rpx_plan_free(&rpx.plan);
     rpx_module_free(&rpx.module);
