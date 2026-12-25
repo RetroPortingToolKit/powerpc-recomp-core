@@ -101,7 +101,7 @@ static bool discover(Rpx* rpx, DrDiscoveryStats* stats) {
                 entries[input.entry_count++] = plan->exports[i].original;
         for (u32 i = 0; i < plan->relocation_count; ++i) {
             const RpxPlanRelocation* r = &plan->relocations[i];
-            if (r->import < 0 && r->kind != RPX_R_REL24 && r->kind < RPX_R_REL16_HA && r->symbol_section >= 0)
+            if (r->import < 0 && rpx_names_address(r) && r->symbol_section >= 0)
                 pointers[input.pointer_count++] = (DrDiscoveryPointer){
                     plan->sections[r->section].original + r->offset, r->symbol_value + (u32)r->addend};
         }
@@ -296,7 +296,7 @@ static bool refer_relocations(Rpx* rpx) {
     const RpxPlan* plan = &rpx->plan;
     for (u32 i = 0; i < plan->relocation_count; ++i) {
         const RpxPlanRelocation* r = &plan->relocations[i];
-        if (r->import >= 0 || r->kind == RPX_R_REL24 || r->kind >= RPX_R_REL16_HA || r->symbol_section < 0)
+        if (r->import >= 0 || !rpx_names_address(r) || r->symbol_section < 0)
             continue;
         const u32 site = plan->sections[r->section].original + r->offset, target = r->symbol_value + (u32)r->addend;
         const bool code = rpx_section_is_code(&rpx->module.sections[plan->sections[r->section].source]);

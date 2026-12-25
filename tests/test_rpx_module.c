@@ -225,6 +225,114 @@ static int check_discovery(const Fx* f, const RpxModule* module, const RpxPlan* 
     return 0;
 }
 
+/* The file offset of relocation `index` of .rodata, and of a word of it. */
+static size_t data_reloc(const Fx* f, u32 index) {
+    return read_be32(f->file + fx_header(FX_SEC_RELA_RODATA, 4)) + index * 12u;
+}
+static size_t constant(const Fx* f, u32 address) {
+    return read_be32(f->file + fx_header(FX_SEC_RODATA, 4)) + (address - FX_RODATA);
+}
+
+/* Distances in data, as elf2rpl leaves them: R_PPC_REL32, S+A-P, becomes the
+ * high half (252) at the word and the low half (253) behind it, whose addend is
+ * two more. Four of them are the table of a GCC switch with two arms that save
+ * the link register themselves. One leads to the middle of a body, where
+ * nothing starts; R_PPC_ADDR32, S+A, names a function in just such a place.
+ * SHT_RELA: what the words hold in the file is no part of the value.
+ * The code and its table take the place of some cases of the fixture. */
+static int check_distances(const Fx* f, const char* path) {
+    enum { CASE = 8, WORDS = 36, CASES = WORDS / 2, TABLE_WORDS = 4, EDITS = WORDS + 3 * CASES + TABLE_WORDS + 1 };
+    const u32 start = FX_CASES + CASE * 8u, table = f->case_table + CASE * 4u, body = start + 28u * 4u, loaded = f->optional + 8u;
+    const u32 code[WORDS] = {
+        0x28030003u, FX_BC(12, 1, 4, 104), 0x9421fff0u,                    /* cmplwi r3,3; bgt; stwu r1,-16(r1) */
+        FX_D(15, 9, 0, FX_HA(table)), FX_D(14, 9, 9, FX_LO(table)),        /* lis r9; addi r9,r9 */
+        0x5463103au, 0x7d49182eu, 0x7d2a4a14u, 0x7d2903a6u, FX_BCTR,       /* slwi, lwzx r10, add r9,r10,r9, mtctr */
+        0x7c0802a6u, 0x90010014u, FX_LI(3, 1), FX_BL(start + 52u, f->leaf), 0x80010014u, 0x7c0803a6u, FX_B(64, 72),
+        FX_LI(3, 2), 0x38210010u, FX_BLR,
+        0x7c0802a6u, 0x90010014u, FX_BL(start + 88u, f->leaf), 0x80010014u, 0x7c0803a6u, FX_B(100, 72),
+        FX_LI(3, 3), FX_BLR,
+        FX_B(0, 20), FX_LI(3, 4), FX_BLR, FX_LI(3, 5), FX_BLR, FX_LI(3, 6), FX_BLR, 0,
+    };
+    /* S+A. A word of the table holds the distance of its case from the table,
+     * not from itself, so the addend also has the offset of the word in it. */
+    const u32 cases[TABLE_WORDS] = {start + 40u, start + 68u, start + 80u, start + 68u};
+    const u32 targets[TABLE_WORDS + 1] = {cases[0], cases[1] + 4u, cases[2] + 8u, cases[3] + 12u, body + 4u};
+    u32 first = 0;
+    while (f->data_relocs[first].address != table)
+        CHECK(++first < f->data_reloc_count);
+    /* Not applied, applied, and neither. */
+    for (int stored = 0; stored < 3; ++stored) {
+        Edit edits[EDITS];
+        size_t count = 0;
+        for (u32 i = 0; i < WORDS; ++i)
+            edits[count++] = (Edit){read_be32(f->file + fx_header(FX_SEC_TEXT, 4)) + (start - FX_TEXT) + i * 4u, code[i]};
+        for (u32 i = 0; i < CASES; ++i) {
+            const u32 word = i / 2u, half = i % 2u * 2u;
+            u32 address = table + word * 4u + half, kind = half ? RPX_R_REL16_LO : RPX_R_REL16_HI, target = 0;
+            if (word <= TABLE_WORDS) {
+                target = targets[word] + half;
+            } else if (i == 2u * TABLE_WORDS + 2u) {
+                kind = RPX_R_ADDR32;
+                target = body + 12u;
+            } else {
+                kind = 0; /* R_PPC_NONE */
+                address = table;
+            }
+            edits[count++] = (Edit){data_reloc(f, first + i), address};
+            edits[count++] = (Edit){data_reloc(f, first + i) + 4u, FX_SYM_TEXT << 8 | kind};
+            edits[count++] = (Edit){data_reloc(f, first + i) + 8u, target - FX_TEXT};
+        }
+        for (u32 i = 0; i <= TABLE_WORDS; ++i)
+            edits[count++] = (Edit){constant(f, table + i * 4u),
+                                    stored == 0 ? 0u : stored == 1 ? targets[i] - (table + i * 4u) : 0x5a5a5a5au};
+        CHECK(count == EDITS);
+        u8* copy = edited(f, edits, count);
+        RpxModule module;
+        RpxPlan plan;
+        CHECK(fx_write(path, copy, f->file_size) && rpx_module_load(&module, path) && rpx_plan_create(&plan, &module));
+        free(copy);
+        CHECK(rpx_module_link(&module, &plan));
+        const RpxSection *text = &module.sections[FX_SEC_TEXT], *constants = &module.sections[FX_SEC_RODATA];
+        const DrDiscoveryRange code_range = {text->address, text->size, text->data};
+        const DrDiscoveryRange data_range = {constants->address, constants->size, constants->data};
+        for (u32 i = 0; i <= TABLE_WORDS; ++i)
+            CHECK(read_be32(constants->data + (table - FX_RODATA) + i * 4u) ==
+                  (i < TABLE_WORDS ? cases[i] - table : body + 4u - (table + i * 4u)));
+        DrDiscoveryPointer pointers[FX_MAX_RELOCS];
+        size_t pointer_count = 0, distances = 0;
+        for (u32 i = 0; i < plan.relocation_count; ++i) {
+            const RpxPlanRelocation* r = &plan.relocations[i];
+            const u32 site = plan.sections[r->section].original + r->offset;
+            distances += site - table < 4u * (TABLE_WORDS + 1u) && !rpx_names_address(r);
+            if (r->import < 0 && r->symbol_section >= 0 && rpx_names_address(r))
+                pointers[pointer_count++] = (DrDiscoveryPointer){site, r->symbol_value + (u32)r->addend};
+        }
+        CHECK(distances == 2u * (TABLE_WORDS + 1u));
+        const DrDiscoveryInput input = {.text = &code_range, .text_count = 1, .data = &data_range, .data_count = 1,
+            .entries = &plan.entry, .entry_count = 1, .pointers = pointers, .pointer_count = pointer_count,
+            .loaded = &loaded, .loaded_count = 1, .relocated = true, .branch_tables = true};
+        DrNativeSymbols symbols;
+        CHECK(dr_discover_image_functions(&input, &symbols, NULL));
+        const DrNativeSymbol* s = dr_native_symbol_at(&symbols, table);
+        CHECK(s && s->kind == DR_NATIVE_RELATIVE_JUMP_TABLE && s->size == 4u * TABLE_WORDS);
+        s = dr_native_symbol_at(&symbols, start);
+        CHECK(s && s->kind == DR_NATIVE_FUNCTION && s->size == 112u);
+        for (u32 i = 0; i < TABLE_WORDS; ++i)
+            CHECK(!dr_native_symbol_at(&symbols, cases[i]));
+        s = dr_native_symbol_at(&symbols, body);
+        CHECK(s && s->kind == DR_NATIVE_FUNCTION && s->size == 12u && !dr_native_symbol_at(&symbols, targets[TABLE_WORDS]));
+        s = dr_native_symbol_at(&symbols, body + 12u);
+        CHECK(s && s->kind == DR_NATIVE_FUNCTION && s->size == 8u);
+        dr_native_symbols_free(&symbols);
+        rpx_plan_free(&plan);
+        rpx_module_free(&module);
+    }
+    /* The loader has no rule for the whole word, so a module that still has
+     * R_PPC_REL32 did not come out of elf2rpl. */
+    CHECK(refuses_word(path, f, data_reloc(f, first) + 4u, FX_SYM_TEXT << 8 | 26u));
+    return 0;
+}
+
 static bool patches(RpxModule* module, const char* text) {
     static const char* const path = "rpx_module_test.txt";
     const bool ok = fx_write(path, (const u8*)text, strlen(text)) && rpx_module_patch_code(module, path);
@@ -425,6 +533,7 @@ int main(int argc, char** argv) {
     /* Two imports cannot share one: its address stands for a single one. */
     CHECK(refuses_word(path, &f, text_reloc(&f, site) + 4u, FX_SYM_VALUE << 8 | 10u));
     CHECK(!check_thunk_places(&f, path));
+    CHECK(!check_distances(&f, path));
     /* An export is an address of this module, by its relocation too. */
     const size_t export_rela = read_be32(f.file + fx_header(FX_SEC_RELA_FEXPORTS, 4));
     CHECK(refuses_word(path, &f, export_rela + 4u, FX_SYM_ADD << 8 | 1u));

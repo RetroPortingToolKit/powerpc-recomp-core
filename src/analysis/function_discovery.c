@@ -973,9 +973,15 @@ static DrComputedBranch infer_table(Image* image, u32 first, u32 limit, u32 abov
     return found->outside || functions ? DR_BRANCH_POINTER : DR_BRANCH_UNKNOWN;
 }
 
+static bool leads_to_code(const Image* image, u32 address) {
+    return text_index(image, address) != UINT32_MAX && is_code(instruction_at(image, address).raw, address);
+}
+
 /* What a bctr of the code in [first, limit) is, `end` and `mark` being those of
  * the walk so far. Only relocations make it certain: a case is a word that the
- * loader sets to an address in that code, or a distance to one. A recovered
+ * loader sets to an address in that code, or a distance to one. An array of
+ * functions holds no distances, so a table of those that has a bound may also
+ * lead to a part of the function that lies elsewhere. A recovered
  * table is added and leaves its cases in image->cases. Targets that may as well
  * be functions keep their own entries, and the bctr is a call through them.
  * Without a mark no walk has reached the bctr. */
@@ -996,7 +1002,8 @@ static DrComputedBranch settle_branch(Image* image, u32 first, u32 limit, u32 en
         if (!read_word(image, at, &word) || (!found.count && entries && in_table(image, at)))
             break;
         const u32 target = found.relative ? found.table + word : named_word(image, at);
-        const bool here = !(target & 3u) && target >= first && target < limit && (mark || target > bctr);
+        const bool here = (!(target & 3u) && target >= first && target < limit && (mark || target > bctr)) ||
+                          (found.relative && found.count && leads_to_code(image, target));
         if (!here && !found.count)
             break;
         if (!here)
@@ -1197,6 +1204,63 @@ static void seed_calls_and_prologues(Image* image) {
             }
             if (is_prologue(raw) && entry_shape(image, a))
                 add_boundary(image, a, ORIGIN_PROLOGUE);
+        }
+    }
+}
+
+/* Keeps the arms of a switch in its function. GCC can save registers in the
+ * arms that need it, not in front of the switch (separate shrink-wrapping).
+ * Such an arm begins with mflr behind the bctr or behind the end of another
+ * arm, just as a function does behind the one before it. A table of distances
+ * tells them apart before any extent is known: nothing else holds distances
+ * from itself that are added to its address for a bctr. What the switch and the
+ * code before it reach, up to the last case, starts no function, unless a call
+ * or the module names it. */
+static void join_arms(Image* image) {
+    for (size_t t = 0; t < image->text_count; ++t) {
+        const Range* r = &image->text[t];
+        const u32 base = text_index(image, r->address);
+        u32 first = r->address;
+        for (u32 off = 0; off < r->size; off += 4u) {
+            const u32 a = r->address + off;
+            if (image->origin[base + off / 4u] & (ORIGIN_STRONG | ORIGIN_HELPER))
+                first = a;
+            if (be32(r->bytes + off) != 0x4E800420u || a == first)
+                continue;
+            const u32 limit = next_boundary(image, a, ORIGIN_ENTRY | ORIGIN_CALL | ORIGIN_HELPER);
+            Switch found;
+            if (read_branch(image, first, limit, a, &found) != DR_BRANCH_SWITCH || !found.relative || !found.named)
+                continue;
+            const u32 bound = found.count && found.count < MAX_TABLE_ENTRIES ? found.count : MAX_TABLE_ENTRIES;
+            u32 entries = 0, last = first;
+            image->trace.count = 0;
+            push(&image->trace, first);
+            for (; entries < bound; ++entries) {
+                u32 word;
+                if (!read_word(image, found.table + entries * 4u, &word) || !leads_to_code(image, found.table + word))
+                    break;
+                const u32 target = found.table + word;
+                if (target > first && target < limit) {
+                    push(&image->trace, target);
+                    if (target > last)
+                        last = target;
+                } else if (!found.count) {
+                    break;
+                }
+            }
+            if (found.count && entries != found.count)
+                continue;
+            const u32 mark = ++image->last_owner;
+            while (image->trace.count) {
+                const u32 at = image->trace.items[--image->trace.count];
+                if (at < first || at >= limit || !leads_to_code(image, at) || image->owner[text_index(image, at)] == mark)
+                    continue;
+                const u32 index = text_index(image, at);
+                image->owner[index] = mark;
+                if (at > first && at <= last)
+                    image->origin[index] &= (u8)~ORIGIN_PROLOGUE;
+                push_successors(image, &image->trace, at, instruction_at(image, at).raw);
+            }
         }
     }
 }
@@ -1463,6 +1527,8 @@ bool dr_discover_image_functions(const DrDiscoveryInput* input, DrNativeSymbols*
     for (size_t i = 0; i < input->entry_count; ++i)
         add_boundary(&image, input->entries[i], ORIGIN_ENTRY);
     seed_calls_and_prologues(&image);
+    if (image.relocated)
+        join_arms(&image);
 
     /* Strong boundaries settle first, so a data word that points into a
      * switch case cannot cut the function before its table is recovered.

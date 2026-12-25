@@ -232,7 +232,7 @@ static int test_named_functions(void) {
 #define IF_GREATER(from, to) (0x41810000u | (((u32)(to) - (u32)(from)) * 4u & 0xfffcu))
 #define IF_EQUAL(from, to) (0x41820000u | (((u32)(to) - (u32)(from)) * 4u & 0xfffcu))
 
-enum { PROGRAM_WORDS = 32, PROGRAM_DATA = 6, PROGRAM_POINTERS = 8 };
+enum { PROGRAM_WORDS = 36, PROGRAM_DATA = 6, PROGRAM_POINTERS = 8 };
 #define NOTHING 0xffffffffu
 typedef struct {
     const char* name;
@@ -459,6 +459,48 @@ static int test_two_switches(void) {
     return check_program(&p);
 }
 
+/* A switch as GCC writes it when only some of its arms call something: these
+ * save the link register themselves (separate shrink-wrapping), so the mflr of
+ * the first arm follows the bctr and that of another one the end of the arm
+ * before it. They are no functions, with or without a bound for the table. An
+ * arm that a data word names is one; an arm behind another function is one as
+ * well, and that function stays. The table is read in every case. */
+enum { ONE_FUNCTION, NO_BOUND, NAMED_ARM, ARM_ELSEWHERE, ARMS };
+static int test_arms(int form) {
+    static const char* const names[ARMS] = {"arms with their own prologue", "the same without a bound", "a named arm", "an arm elsewhere"};
+    static const u32 code[] = {
+        CALL(0, 3), 0x4E800020u, 0,
+        0x28030003u, IF_GREATER(4, 29), 0x9421FFF0u,                 /* cmplwi r3,3; bgt; stwu r1,-16(r1) */
+        0x3D200000u | HIGH(SITES), 0x39290000u | LOW(SITES),         /* lis r9; addi r9,r9 */
+        0x5463103Au, 0x7D49182Eu, 0x7D2A4A14u,                       /* slwi r3,r3,2; lwzx r10,r9,r3; add r9,r10,r9 */
+        0x7D2903A6u, 0x4E800420u,
+        0x7C0802A6u, 0x90010014u, 0x38600001u, CALL(16, 0),          /* mflr r0; stw r0,20(r1); li r3,1; bl */
+        0x80010014u, 0x7C0803A6u, JUMP(19, 21),                      /* lwz r0,20(r1); mtlr r0; b */
+        0x38600002u, 0x38210010u, 0x4E800020u,                       /* li r3,2; addi r1,r1,16; blr */
+        0x7C0802A6u, 0x90010014u, CALL(25, 0), 0x80010014u, 0x7C0803A6u, JUMP(28, 21),
+        0x38600003u, 0x4E800020u,
+        0x7C0802A6u, 0x4E800020u,                                    /* another function */
+        0x38600004u, JUMP(34, 21),
+    };
+    static const struct { u32 words; Extent extents[4]; size_t count; } expected[ARMS] = {
+        {31, {{0, 8}, {3, 112}}, 2},
+        {29, {{0, 8}, {3, 104}}, 2},
+        {31, {{0, 8}, {3, 80}, {23, 32}}, 3},
+        {35, {{0, 8}, {3, 112}, {31, 8}, {33, 8}}, 4},
+    };
+    const u32 targets[4] = {13, 20, 23, form == ARM_ELSEWHERE ? 33 : 20};
+    Program p = {.name = names[form], .words = expected[form].words, .table_size = 16, .table_kind = DR_NATIVE_RELATIVE_JUMP_TABLE,
+                 .tables = 1, .switches = 1, .unknown = NOTHING, .runs_on = NOTHING, .extent_count = expected[form].count};
+    memcpy(p.code, code, expected[form].words * 4u);
+    memcpy(p.extents, expected[form].extents, sizeof(expected[form].extents));
+    if (form == NO_BOUND)
+        p.code[3] = p.code[4] = 0x60000000u;
+    for (u32 i = 0; i < 4; ++i)
+        p.data[i] = PLACE(targets[i]) - SITES;
+    name_word(&p, 5, form == NAMED_ARM ? 23 : 3);
+    return check_program(&p);
+}
+
 /* A tail call through an array of three small functions that only the array
  * names. They follow the caller, so the array looks like the table of a switch;
  * but each is complete in itself, and others may call it through the array. */
@@ -533,6 +575,9 @@ static int test_running_on(void) {
 static int test_programs(void) {
     for (int form = 0; form < FORMS; ++form)
         if (!test_switch(form, false) || !test_switch(form, true))
+            return 0;
+    for (int form = 0; form < ARMS; ++form)
+        if (!test_arms(form))
             return 0;
     for (int form = 0; form < ARRAYS; ++form)
         if (!test_call_table(form))

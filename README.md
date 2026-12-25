@@ -129,8 +129,12 @@ registers at any of them.
 
 Discovery reads code pointers from relocations and recovers the Green Hills
 switch, a run of branches behind its `bctr`, and the shared runs that restore
-registers through r11, which functions enter by a tail branch. `rpx_plan_create` also gives a
-loader the regions, relocations, import thunks and exports.
+registers through r11, which functions enter by a tail branch. It also recovers
+GCC's switch, a table of distances from itself. Distances (`R_PPC_REL32`, which
+elf2rpl splits into two halves) name no function. An arm of such a switch may
+begin with a prologue of its own and stays a part of its function.
+`rpx_plan_create` also gives a loader the regions, relocations, import thunks and
+exports.
 
 `DR_NATIVE_ADDRESS_ALIAS`, `DR_NATIVE_LINK_BASE`, `DR_NATIVE_LINK_SIZE` and
 `DR_NATIVE_MEMORY_BASE` set the link window and mirror bit of the ordinary ABI;

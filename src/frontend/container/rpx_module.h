@@ -87,6 +87,13 @@ typedef struct {
     s32 addend;
     s32 import; /* or -1 */
 } RpxPlanRelocation;
+/* Whether the relocation puts an address into its field, or a half of one: S+A,
+ * by R_PPC_ADDR32 and R_PPC_ADDR16_LO, _HI and _HA. Such a field names what is
+ * there. A distance (S+A-P) names nothing. R_PPC_REL24 is that of a branch,
+ * which the instruction shows. elf2rpl turns R_PPC_REL32, for which the loader
+ * has no rule, into the halves 252 and 253; these are in the switch tables and
+ * the unwind data of GCC, and Green Hills modules have none. */
+bool rpx_names_address(const RpxPlanRelocation* relocation);
 typedef struct { const char* name; bool data; u32 section, original; } RpxPlanExport;
 /* The code address that calls to an import reach. */
 typedef struct { u32 original, import; } RpxPlanThunk;

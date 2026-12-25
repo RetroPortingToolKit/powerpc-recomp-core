@@ -329,6 +329,15 @@ static u32 relocation_width(u32 kind) {
     return kind == RPX_R_ADDR32 || kind == RPX_R_REL24 ? 4u : 2u;
 }
 
+bool rpx_names_address(const RpxPlanRelocation* relocation) {
+    switch (relocation->kind) {
+    case RPX_R_ADDR32: case RPX_R_ADDR16_LO: case RPX_R_ADDR16_HI: case RPX_R_ADDR16_HA:
+        return true;
+    default:
+        return false;
+    }
+}
+
 /* S + A of the ELF relocation rules, at the link addresses. */
 static u32 relocated_value(const RpxPlanRelocation* r) { return r->symbol_value + (u32)r->addend; }
 /* What the 24-bit word displacement of an I-form branch can hold. */
