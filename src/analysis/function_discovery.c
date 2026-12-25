@@ -741,6 +741,25 @@ static bool seed_pointers(Image* image, const u8* covered) {
     return changed;
 }
 
+/* Relocated code addresses that the host cannot enter: neither a function nor
+ * the return of a call, which is a continuation of its function. */
+static size_t count_stray_pointers(const Image* image) {
+    size_t strays = 0;
+    for (size_t i = 0; i < image->pointer_count; ++i) {
+        const DrDiscoveryPointer* p = &image->pointers[i];
+        const u32 index = text_index(image, p->target);
+        u32 raw;
+        if (index == UINT32_MAX || image->extent[index] || in_table(image, p->site) || in_table(image, p->target) ||
+            branch_table_containing(image, p->target) || helper_containing(image, p->target) ||
+            !read_word(image, p->target, &raw) || !is_code(raw, p->target))
+            continue;
+        if (read_word(image, p->target - 4u, &raw) && ppc_decode(raw, p->target - 4u).lk)
+            continue;
+        ++strays;
+    }
+    return strays;
+}
+
 static bool seed_gaps(Image* image, const u8* covered) {
     bool changed = false;
     for (size_t t = 0; t < image->text_count; ++t) {
@@ -910,6 +929,7 @@ bool dr_discover_image_functions(const DrDiscoveryInput* input, DrNativeSymbols*
         for (u32 i = 0; i < image.text_words; ++i)
             local.covered_bytes += covered[i] ? 4u : 0u;
         local.text_bytes = image.text_words * 4u;
+        local.stray_pointers = count_stray_pointers(&image);
     }
 
 done:

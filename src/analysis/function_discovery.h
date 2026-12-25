@@ -22,6 +22,7 @@ typedef struct {
     size_t pointer_seeds;
     size_t tail_seeds;
     size_t gap_seeds;
+    size_t stray_pointers; /* relocated code addresses that are no place the host can enter */
     u32 covered_bytes;
     u32 text_bytes;
 } DrDiscoveryStats;

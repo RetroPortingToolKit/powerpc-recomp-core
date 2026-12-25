@@ -387,9 +387,9 @@ int dr_native_function_rpx_main(int argc, char** argv) {
     if (ok)
         printf("%s: %zu functions and %zu register helpers in %u sources, "
                "%zu jump tables, %zu branch tables, %zu switch targets, "
-               "%u imports, %zu operands; %u of %u text bytes covered\n",
+               "%u imports, %zu operands; %u of %u text bytes covered, %zu code addresses without an entry\n",
                rpx.name, functions - stats.helpers, stats.helpers, shards, stats.jump_tables, stats.branch_tables, rpx.target_count,
-               rpx.plan.import_count, rpx.operand_count, stats.covered_bytes, stats.text_bytes);
+               rpx.plan.import_count, rpx.operand_count, stats.covered_bytes, stats.text_bytes, stats.stray_pointers);
     dr_ppc_set_unit_cycles(false);
     free(rpx.targets);
     free(rpx.fields);

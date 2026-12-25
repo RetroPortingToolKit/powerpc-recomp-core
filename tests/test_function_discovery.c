@@ -207,6 +207,7 @@ static int test_named_functions(void) {
     CHECK(result, "with relocations");
     CHECK(stats.covered_bytes == stats.text_bytes, "covered %u of %u bytes", stats.covered_bytes, stats.text_bytes);
     CHECK(stats.pointer_seeds == 6, "%zu pointer seeds", stats.pointer_seeds);
+    CHECK(stats.stray_pointers == 1, "%zu stray pointers", stats.stray_pointers); /* the middle of method */
 
     /* Plain words, as in a DOL, name only what no control flow reaches and no
      * reached code follows: inside a body they may be cases of a switch. */
