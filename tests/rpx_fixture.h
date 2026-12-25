@@ -47,6 +47,7 @@ typedef struct {
     u32 other, stale_call, stale_tail, stale_field, stale_switch, stale_table, loaded_word;
     u32 save_gpr, rest_gpr, save_fpr, rest_fpr, spill, spill_tail, spill_if;
     u32 merge, merge_into, merge_call; /* the last two enter the first one inside */
+    u32 counted, counted_head, counted_middle, enter_counted;
     u32 call_table, called; /* a tail call through an array of the three functions at `called` */
     u32 rejoin, rejoin_case, sum;
     u32 distance; /* three halves relative to themselves, in .rodata */
@@ -559,7 +560,35 @@ static inline void fx_code(Fx* f) {
     fx_put(f, FX_D(14, 3, 3, 1));
     fx_put(f, FX_MTSPR(8, 30));
     fx_put(f, FX_BLR);
-    f->call_table = fx_start(f);
+    /* A loop that others enter at its head and in its middle, with values of
+     * their own in the count, the carry bit and f2. */
+    f->counted = fx_start(f);
+    f->counted_head = f->counted + 20u;
+    f->counted_middle = f->counted + 24u;
+    fx_put(f, FX_D(14, 5, 3, 1));
+    fx_put(f, FX_MTSPR(9, 5));
+    fx_put(f, FX_D(12, 6, 3, 0xffff));                                  /* addic r6,r3,-1 */
+    fx_put(f, FX_X(63, 2, 0, 1, 72, 0));                                /* fmr f2,f1 */
+    fx_put(f, FX_LI(7, 0xffff));
+    fx_put(f, FX_X(31, 7, 7, 3, 138, 0));                               /* adde r7,r7,r3 */
+    fx_put(f, FX_X(31, 8, 8, 0, 202, 0));                               /* addze r8,r8 */
+    fx_put(f, FX_A(63, 2, 2, 1, 0, 21));                                /* fadd f2,f2,f1 */
+    fx_put(f, FX_BC(16, 0, fx_pc(f), f->counted_head));                 /* bdnz */
+    fx_put(f, FX_X(31, 3, 7, 8, 138, 0));                               /* adde r3,r7,r8 */
+    fx_put(f, FX_MFSPR(9, 9));
+    fx_put(f, FX_BLR);
+    f->enter_counted = fx_start(f);
+    fx_put(f, FX_D(14, 5, 3, 2));
+    fx_put(f, FX_MTSPR(9, 5));
+    fx_put(f, FX_A(63, 2, 1, 1, 0, 21));                                /* fadd f2,f1,f1 */
+    fx_put(f, FX_LI(7, 7));
+    fx_put(f, FX_LI(8, 0));
+    fx_put(f, FX_D(11, 0, 3, 3));
+    fx_put(f, FX_D(8, 9, 3, 1));                                        /* subfic r9,r3,1 */
+    fx_put(f, FX_BC(12, 2, fx_pc(f), f->counted_head));
+    fx_put(f, FX_B(fx_pc(f), f->counted_middle));
+    fx_put(f, 0);
+    f->call_table = fx_pc(f);
     fx_call_table(f);
     /* Goes to an address in r12 that nothing shows. At rejoin_case it is a place
      * inside: that sets r4 and joins the way that leaves r4 as it was. */

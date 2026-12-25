@@ -192,6 +192,10 @@ static int check_discovery(const Fx* f, const RpxModule* module, const RpxPlan* 
     CHECK(function && function->size == 20u);
     function = dr_native_symbol_at(&symbols, f->merge_call);
     CHECK(function && function->size == 28u);
+    function = dr_native_symbol_at(&symbols, f->counted);
+    CHECK(function && function->size == 48u);
+    function = dr_native_symbol_at(&symbols, f->enter_counted);
+    CHECK(function && function->size == 36u);
     /* The functions of an array that a tail call goes through stay functions. */
     function = dr_native_symbol_at(&symbols, f->call_table);
     CHECK(function && function->kind == DR_NATIVE_FUNCTION && function->size == 40u);

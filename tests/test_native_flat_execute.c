@@ -77,6 +77,7 @@ static int leave_after_import;
 static u8* gate_in_import;
 static u32 redirected = 1u; /* no instruction has this address */
 static unsigned redirects;
+static bool leave_in_service;
 
 #if DR_NATIVE_CHECKED
 static unsigned char code_memory[CODE_SIZE], data_memory[DATA_SIZE];
@@ -124,6 +125,8 @@ static void service(DrNativeCpu* cpu, u32 pc) {
     if (cpu->state.pc != pc)
         abort();
     cpu->deadline = cpu->work + 7u;
+    if (leave_in_service)
+        cpu->state.pc |= DR_NATIVE_LEAVE;
 }
 
 static void divert(DrNativeCpu* cpu, u32 pc) {
@@ -472,7 +475,7 @@ static int agreement(void) {
         fx.main, fx.leaf, fx.branch_switch, fx.carry_switch, fx.table_switch, fx.loop, fx.indirect, fx.call_import,
         fx.tail_import, fx.trap, fx.restore_tail, fx.other, fx.stale_call, fx.stale_tail, fx.stale_field,
         fx.stale_switch, fx.loaded_word, fx.spill, fx.spill_tail, fx.spill_if,
-        fx.merge, fx.merge_into, fx.merge_call, fx.call_table, fx.rejoin,
+        fx.merge, fx.merge_into, fx.merge_call, fx.counted, fx.enter_counted, fx.call_table, fx.rejoin,
     };
     enum { FRAME = 80 };
     const u32 frame = STACK - 64u;
@@ -499,6 +502,51 @@ static int agreement(void) {
                 return 1;
             }
         }
+    return 0;
+}
+
+/* An entry inside a function takes the whole machine state as it finds it. */
+static int inner_entries(void) {
+    const u32 head = fx.counted_head + FLAT_BIAS, middle = fx.counted_middle + FLAT_BIAS;
+    /* In the middle of the loop, and at its head: the first round of the one
+     * adds the carry that the other function left. */
+    static const struct { u32 r3, sum; u64 work; f64 total; } ways[] = {{1, 10, 23, 40.0}, {2, 13, 27, 48.0}, {3, 22, 31, 56.0}};
+    for (size_t i = 0; i < sizeof(ways) / sizeof(*ways); ++i)
+        /* Then with a deadline that runs out at once and in the loop, where the
+         * host comes back in later or right away. */
+        for (unsigned way = 0; way < 3; ++way) {
+            DrNativeCpu cpu = start(fx.enter_counted);
+            cpu.state.gpr[3] = ways[i].r3;
+            cpu.state.fpr[1] = 8.0;
+            if (way)
+                cpu.deadline = 0;
+            leave_in_service = way == 2;
+            run(&cpu);
+            leave_in_service = false;
+            CHECK(cpu.state.gpr[3] == ways[i].sum && cpu.state.fpr[2] == ways[i].total && !cpu.state.ctr &&
+                  !cpu.state.gpr[9] && cpu.work == ways[i].work && !interpreted);
+            CHECK(way ? services > 1u && service_pc == head : !services);
+        }
+    /* The count and the carry straight from the host. */
+    for (u32 carry = 0; carry < 2; ++carry) {
+        DrNativeCpu cpu = start(fx.counted_middle);
+        cpu.state.ctr = 1;
+        cpu.state.xer = carry << 29;
+        cpu.state.gpr[7] = 100;
+        cpu.state.fpr[1] = 0.5;
+        cpu.state.fpr[2] = 0.25;
+        run(&cpu);
+        CHECK(cpu.state.gpr[3] == 100u + carry && cpu.state.fpr[2] == 0.75 && cpu.work == 6u && !interpreted);
+    }
+    /* Floating point is disabled: the first such instruction behind the entry
+     * takes the interrupt, and what ran before it counts. */
+    DrNativeCpu cpu = start(fx.counted_middle);
+    cpu.state.ctr = 1;
+    cpu.state.xer = 1u << 29;
+    cpu.state.msr = 0;
+    run(&cpu);
+    CHECK(cpu.state.exception == PPC_EXC_FP_UNAVAILABLE && cpu.state.srr0 == middle + 4u && cpu.state.gpr[8] == 1u &&
+          !(cpu.state.xer >> 29 & 1u) && cpu.state.ctr == 1u);
     return 0;
 }
 
@@ -569,6 +617,8 @@ static int control(void) {
         CHECK(cpu.state.gpr[3] == (other ? 2u : 43u) && cpu.state.gpr[5] == (other ? 0u : 7u) &&
               cpu.work == (other ? 7u : 11u) && !interpreted);
     }
+
+    CHECK(!inner_entries());
 
     /* A place that nothing names is reached through the interpreter. From the
      * next return point on it runs compiled, with all that was set there. */
