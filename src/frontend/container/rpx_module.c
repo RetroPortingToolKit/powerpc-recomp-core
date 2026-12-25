@@ -421,10 +421,24 @@ static bool allowed_field(const RpxSection* section, const RpxRelocation* reloca
     }
 }
 
+/* Whether the module itself supplies any byte of the word at an address. */
+static bool supplied(const RpxPlan* plan, u32 address) {
+    for (u32 i = 0; i < plan->section_count; ++i) {
+        const RpxPlanSection* s = &plan->sections[i];
+        if (s->initialized && address < (u64)s->original + s->initialized && (u64)address + 4u > s->original)
+            return true;
+    }
+    return false;
+}
+
+/* The loader writes a return over a thunk and gives its address out as the
+ * import's, so a thunk is a word of its own that nothing else uses. */
 static bool add_thunk(RpxPlan* plan, u32 address, u32 import) {
     for (u32 i = 0; i < plan->thunk_count; ++i)
         if (plan->thunks[i].original == address)
             return plan->thunks[i].import == import || fail("import thunk has two owners", address);
+    if (supplied(plan, address))
+        return fail("import thunk lies on bytes of the module", address);
     plan->thunks[plan->thunk_count++] = (RpxPlanThunk){address, import};
     return true;
 }
@@ -478,12 +492,16 @@ static bool plan_relocations(RpxPlan* plan, const RpxModule* module, const s32* 
             plan->words[plan->word_count++] = (RpxPlanWord){word, kind, plan->relocation_count};
             if (kind == RPX_R_REL24 && symbol->library) {
                 /* The fixed linker already points these branches at local
-                 * thunks, often in the gap behind .text without input bytes. */
+                 * thunks, in the gap behind .text without input bytes. The
+                 * relocation names only the import, so a branch that was left
+                 * unlinked (to itself) has no thunk to take. */
                 const u32 raw = read_be32(section->data + (word - section->address));
                 const u32 target = word + (((raw & 0x03fffffcu) ^ 0x02000000u) - 0x02000000u);
                 if ((raw & 2u) || source->addend || target < code->original ||
                     target - code->original > MAX_REGION - 4u)
                     return fail("import thunk is outside relative code", source->address);
+                if (target == word)
+                    return fail("import call is not linked to a thunk", source->address);
                 if (target + 4u - code->original > code->size)
                     code->size = target + 4u - code->original;
                 if (!add_thunk(plan, target, (u32)out->import))

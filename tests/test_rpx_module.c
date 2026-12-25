@@ -269,6 +269,17 @@ int main(int argc, char** argv) {
     CHECK(refuses_word(path, &f, call + 8u, f.other - FX_TEXT + 2u));
     CHECK(!refuses_word(path, &f, call + 8u, here + 0x01fffffcu) && refuses_word(path, &f, call + 8u, here + 0x02000000u));
     CHECK(!refuses_word(path, &f, call + 8u, here - 0x02000000u) && refuses_word(path, &f, call + 8u, here - 0x02000004u));
+    /* The thunk of an import call is a word that the module does not supply:
+     * a loader overwrites it. `bl .` (48000001, displacement zero) is what an
+     * assembler leaves for the linker and reaches the call itself. The last
+     * word of .text is taken, the first one behind it is free. */
+    const u32 site = f.call_import + 4u, end = FX_TEXT + f.word_count * 4u;
+    const size_t import = read_be32(f.file + fx_header(FX_SEC_TEXT, 4)) + (site - FX_TEXT);
+    CHECK(refuses_word(path, &f, import, 0x48000001u));
+    CHECK(refuses_word(path, &f, import, FX_BL(site, f.leaf)));
+    CHECK(refuses_word(path, &f, import, FX_BL(site, end - 4u)) && !refuses_word(path, &f, import, FX_BL(site, end)));
+    /* Two imports cannot share one: its address stands for a single one. */
+    CHECK(refuses_word(path, &f, text_reloc(&f, site) + 4u, FX_SYM_VALUE << 8 | 10u));
     /* An export is an address of this module, by its relocation too. */
     const size_t export_rela = read_be32(f.file + fx_header(FX_SEC_RELA_FEXPORTS, 4));
     CHECK(refuses_word(path, &f, export_rela + 4u, FX_SYM_ADD << 8 | 1u));
