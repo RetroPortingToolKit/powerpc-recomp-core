@@ -863,7 +863,8 @@ bool dr_discover_image_functions(const DrDiscoveryInput* input, DrNativeSymbols*
 
     /* Strong boundaries settle first, so a data word that points into a
      * switch case cannot cut the function before its table is recovered.
-     * Pointer and gap starts are then admitted only outside known bodies. */
+     * Gap starts are then admitted only outside known bodies, pointer starts
+     * inside one only as seed_pointers says. */
     bool settled = false, weak = false;
     for (int pass = 0; pass < MAX_PASSES && !settled; ++pass) {
         bool tails = false;
