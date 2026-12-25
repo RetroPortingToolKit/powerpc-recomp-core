@@ -50,8 +50,9 @@ typedef struct {
      * entered anywhere. */
     bool enter_anywhere;
     /* Flat ABI: the addresses, sorted, that the module names although no
-     * function starts there. `entered` is as long and receives for each inside
-     * this function whether it is an interior entry point. */
+     * function starts there. Each is an interior entry point of the function
+     * around it, and a branch to one from elsewhere hands it to the base loop.
+     * `entered` is as long and receives a 1 for each inside this function. */
     const u32* interior;
     size_t interior_count;
     u8* entered;

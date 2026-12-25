@@ -46,6 +46,7 @@ typedef struct {
         fallthrough, optional, poll, restore, restore_tail, thunk;
     u32 other, stale_call, stale_tail, stale_field, stale_switch, stale_table, loaded_word;
     u32 save_gpr, rest_gpr, save_fpr, rest_fpr, spill, spill_tail, spill_if;
+    u32 merge, merge_into, merge_call; /* the last two enter the first one inside */
     u32 distance; /* three halves relative to themselves, in .rodata */
     u32 case_table;
     u32 words[FX_MAX_WORDS];
@@ -506,6 +507,31 @@ static inline void fx_code(Fx* f) {
     fx_put(f, FX_MTSPR(8, 12));
     fx_put(f, FX_BC(12, 2, fx_pc(f), fx_helper(f->rest_gpr, 30)));
     fx_put(f, FX_D(14, 3, 3, 1));
+    fx_put(f, FX_BLR);
+    /* Two functions that go on inside another one, as Green Hills merges equal
+     * ends: at its last part, and at a part that its own start does not reach.
+     * Only conditional branches go to that part, so it starts no function. */
+    f->merge = fx_start(f);
+    const u32 middle = f->merge + 8u, join = f->merge + 16u;
+    fx_put(f, FX_LI(4, 1));
+    fx_put(f, FX_B(fx_pc(f), join));
+    fx_put(f, FX_D(14, 5, 3, 7));
+    fx_put(f, FX_D(14, 3, 3, 2));
+    fx_put(f, FX_X(31, 3, 3, 4, 266, 0));
+    fx_put(f, FX_BLR);
+    f->merge_into = fx_start(f);
+    fx_put(f, FX_D(11, 0, 3, 0));
+    fx_put(f, FX_LI(4, 20));
+    fx_put(f, FX_BC(12, 2, fx_pc(f), middle));
+    fx_put(f, FX_LI(4, 30));
+    fx_put(f, FX_B(fx_pc(f), join));
+    f->merge_call = fx_start(f);
+    fx_put(f, FX_MFSPR(30, 8));
+    fx_put(f, FX_D(11, 0, 3, 0));
+    fx_put(f, FX_LI(4, 40));
+    fx_put(f, FX_BC(12, 2, fx_pc(f), middle) | 1u);
+    fx_put(f, FX_D(14, 3, 3, 1));
+    fx_put(f, FX_MTSPR(8, 30));
     fx_put(f, FX_BLR);
     while (fx_pc(f) < FX_CASES)
         fx_put(f, 0);

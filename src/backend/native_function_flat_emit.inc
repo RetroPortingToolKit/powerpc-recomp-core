@@ -390,13 +390,21 @@ static size_t first_interior(const DrNativeEmission* emission, u32 address) {
     return first;
 }
 
+/* A branch to a named address inside another function, or a call to one inside
+ * its own. */
+static bool leaves_for_interior(const DrNativeEmission* emission, DrNativeTransfer edge) {
+    const size_t i = first_interior(emission, edge.target);
+    return (edge.kind == DR_NATIVE_CALL_INTERIOR || edge.kind == DR_NATIVE_UNBOUND) &&
+           i < emission->interior_count && emission->interior[i] == edge.target;
+}
+
 static void emit_flat_transfer(FILE* out, const PPCInst* in, const DrNativeSymbols* symbols, DrNativeTransfer edge,
                                const DrNativeEmission* emission, const NativeRegisters* regs) {
     if (edge.kind == DR_NATIVE_SAVE_RESTORE && fpr_helper(edge.symbol))
         emit_fp_check(out, in, regs);
     const bool conditional = in->op != PPC_OP_B && in->bo != 20u;
     const bool indirect = edge.kind == DR_NATIVE_BRANCH_INDIRECT || edge.kind == DR_NATIVE_CALL_INDIRECT;
-    if (edge.kind == DR_NATIVE_CALL_INTERIOR || edge.kind == DR_NATIVE_UNBOUND) {
+    if ((edge.kind == DR_NATIVE_CALL_INTERIOR || edge.kind == DR_NATIVE_UNBOUND) && !leaves_for_interior(emission, edge)) {
         /* The whole instruction, condition included, is the interpreter's. */
         emit_flat_exit(out, in, regs);
         return;
@@ -439,6 +447,10 @@ static void emit_flat_transfer(FILE* out, const PPCInst* in, const DrNativeSymbo
         if (edge.kind == DR_NATIVE_BRANCH_INDIRECT)
             emit_local_switch(out, in->address, emission->local_targets, emission->target_count, regs);
         emit_flat_call(out, in, "cpu->state.pc = target; dr_native_linked(cpu, target)(cpu, mem);", regs);
+        break;
+    case DR_NATIVE_CALL_INTERIOR: case DR_NATIVE_UNBOUND:
+        emit_flat_publish(out, regs, 0);
+        fprintf(out, "    cpu->state.pc = DR_NATIVE_GUEST_PC(0x%08Xu);\n    return;\n", edge.target);
         break;
     default:
         break;

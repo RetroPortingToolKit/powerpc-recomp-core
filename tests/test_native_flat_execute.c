@@ -472,6 +472,7 @@ static int agreement(void) {
         fx.main, fx.leaf, fx.branch_switch, fx.carry_switch, fx.table_switch, fx.loop, fx.indirect, fx.call_import,
         fx.tail_import, fx.trap, fx.restore_tail, fx.other, fx.stale_call, fx.stale_tail, fx.stale_field,
         fx.stale_switch, fx.loaded_word, fx.spill, fx.spill_tail, fx.spill_if,
+        fx.merge, fx.merge_into, fx.merge_call,
     };
     enum { FRAME = 80 };
     const u32 frame = STACK - 64u;
@@ -550,6 +551,20 @@ static int control(void) {
     cpu.state.gpr[4] = 7;
     run(&cpu);
     CHECK(cpu.state.gpr[3] == (FLAT_BIAS ? 0x10007u : 6u) && cpu.work == 3u && interpreted == (FLAT_BIAS ? 2u : 0u));
+
+    /* Branches into the inside of another function stay compiled, also where
+     * its own start does not lead. */
+    for (u32 other = 0; other < 2; ++other) {
+        cpu = start(fx.merge_into);
+        cpu.state.gpr[3] = other;
+        run(&cpu);
+        CHECK(cpu.state.gpr[3] == (other ? 31u : 22u) && cpu.state.gpr[5] == (other ? 0u : 7u) && cpu.work == 7u && !interpreted);
+        cpu = start(fx.merge_call);
+        cpu.state.gpr[3] = other;
+        run(&cpu);
+        CHECK(cpu.state.gpr[3] == (other ? 2u : 43u) && cpu.state.gpr[5] == (other ? 0u : 7u) &&
+              cpu.work == (other ? 7u : 11u) && !interpreted);
+    }
 
     /* The deadline is looked at on entry and at each loop head. */
     cpu = start(fx.loop);

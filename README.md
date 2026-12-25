@@ -117,7 +117,8 @@ tables name and that the host can enter neither at a function nor inside one,
 with everything that names it, and the switches whose table was not found. The
 interpreter would run each. With `--accept-unentered` the command fails unless
 their number is COUNT. The report also lists the addresses entered inside a
-function, and functions that run into the next one, which unwinds the host stack.
+function, where a branch from another function leaves to the host's base loop and
+goes on there, and functions that run into the next one, which unwinds the host stack.
 
 Discovery reads code pointers from relocations and recovers the Green Hills
 switch, a run of branches behind its `bctr`, and the shared runs that restore

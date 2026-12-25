@@ -1106,6 +1106,9 @@ bool dr_emit_native_function(FILE* out, const DrNativeSymbols* symbols,
             if (edge.kind == DR_NATIVE_BRANCH_INDIRECT)
                 for (size_t t = 0; t < target_count && local_targets[t] <= in->address; ++t)
                     leaders[(local_targets[t]-function->address)/4u] |= ENTRY_POINT;
+            /* A call that leaves for the inside of a function returns here. */
+            if (in->lk && i+1 < count && leaves_for_interior(emission, edge))
+                leaders[i+1] |= BRANCH_TARGET | ENTRY_POINT;
         }
     }
     if (emission->flat) {
@@ -1113,13 +1116,15 @@ bool dr_emit_native_function(FILE* out, const DrNativeSymbols* symbols,
         leaders[0] |= BRANCH_TARGET | ENTRY_POINT;
         for (u32 i = 0; emission->enter_anywhere && i < count; ++i)
             leaders[i] |= BLOCK_START | BRANCH_TARGET | ENTRY_POINT;
+        for (size_t i = first_interior(emission, function->address);
+             i < emission->interior_count && emission->interior[i] - function->address < function->size; ++i) {
+            leaders[(emission->interior[i] - function->address)/4u] |= BLOCK_START | BRANCH_TARGET | ENTRY_POINT;
+            emission->entered[i] = 1;
+        }
         point_count=0;
         for (u32 i = 0; i < count; ++i)
             if (leaders[i] & ENTRY_POINT)
                 points[point_count++] = function->address + i*4u;
-        for (size_t i = first_interior(emission, function->address);
-             i < emission->interior_count && emission->interior[i] - function->address < function->size; ++i)
-            emission->entered[i] = (leaders[(emission->interior[i] - function->address)/4u] & ENTRY_POINT) != 0;
     }
     const bool saving_thread=emission->thread_save_site>=function->address &&
         emission->thread_save_site-function->address<function->size;

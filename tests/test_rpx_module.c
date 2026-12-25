@@ -186,6 +186,12 @@ static int check_discovery(const Fx* f, const RpxModule* module, const RpxPlan* 
     function = dr_native_symbol_at(&symbols, f->restore + 4u);
     CHECK(function && function->kind == DR_NATIVE_FUNCTION && function->size == 24u);
     CHECK(stats.helpers == 4);
+    function = dr_native_symbol_at(&symbols, f->merge);
+    CHECK(function && function->kind == DR_NATIVE_FUNCTION && function->size == 24u);
+    function = dr_native_symbol_at(&symbols, f->merge_into);
+    CHECK(function && function->size == 20u);
+    function = dr_native_symbol_at(&symbols, f->merge_call);
+    CHECK(function && function->size == 28u);
     function = dr_native_symbol_at(&symbols, f->save_gpr);
     CHECK(function && function->kind == DR_NATIVE_SAVE_GPR && function->size == 76u);
     function = dr_native_symbol_at(&symbols, fx_helper(f->rest_fpr, 30));

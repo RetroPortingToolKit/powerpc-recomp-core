@@ -132,6 +132,9 @@ static NativeRegisterFlow* native_register_flow(const DrNativeSymbols* symbols,
     }
 
     flow[0].reached=true;
+    for(size_t i=first_interior(emission,function->address);
+        i<emission->interior_count && emission->interior[i]-function->address<function->size;++i)
+        flow[(emission->interior[i]-function->address)/4u].reached=true;
     bool changed;
     do {
         changed=false;
