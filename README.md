@@ -77,7 +77,7 @@ CMake manifests record `DR_NATIVE_INSTRUCTION_STATE` /
 ## Hosts with a flat guest address space (Wii U)
 
 `function-native-rpx MODULE NAME OUTPUT_DIRECTORY [--relocatable]
-[--accept-unentered COUNT]` emits an RPX or RPL against `backend/native_function_flat_abi.h`. That ABI is versioned
+[--accept-unentered none|ADDRESS,...]` emits an RPX or RPL against `backend/native_function_flat_abi.h`. That ABI is versioned
 separately and shares no layout with the ABI above, which it leaves unchanged.
 
 - Guest address X is `mem+X` for all 32 bits. The host reserves 4 GiB and at
@@ -114,11 +114,18 @@ addresses has to apply the same relocations to guest memory.
 
 `native_report.txt` lists the code that relocations, direct branches or recovered
 tables name and that the host can enter neither at a function nor inside one,
-with everything that names it, and the switches whose table was not found. The
-interpreter would run each. With `--accept-unentered` the command fails unless
-their number is COUNT. The report also lists the addresses entered inside a
-function, where a branch from another function leaves to the host's base loop and
-goes on there, and functions that run into the next one, which unwinds the host stack.
+with everything that names it, and each `bctr` whose targets are not all known.
+The interpreter would run the code there. `--accept-unentered` names the places
+that are known and accepted, as addresses of eight hexadecimal digits with commas
+between them, or `none`: the command fails when the module has others or lacks
+one of them. The report also lists each `bctr` that calls a function through a
+pointer, the addresses entered inside a function, where a branch from another
+function leaves to the host's base loop and goes on there, and the functions that
+end without a branch. Those call the next function as a tail call.
+
+The host can come in at a function's start, behind each call, at each loop head
+and at each address inside that the module names. A body assumes nothing about
+registers at any of them.
 
 Discovery reads code pointers from relocations and recovers the Green Hills
 switch, a run of branches behind its `bctr`, and the shared runs that restore

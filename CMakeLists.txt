@@ -327,6 +327,10 @@ if(CMAKE_SIZEOF_VOID_P EQUAL 8 AND NOT MSVC)
     add_custom_command(OUTPUT "${_flat}/fixture.rpl"
         COMMAND ${CMAKE_COMMAND} -E make_directory "${_flat}"
         COMMAND test_rpx_module "${_flat}/fixture.rpl" DEPENDS test_rpx_module VERBATIM)
+    add_custom_target(native_flat_fixture ALL DEPENDS "${_flat}/fixture.rpl")
+    add_test(NAME native_report COMMAND ${CMAKE_COMMAND} -DRECOMPILER=$<TARGET_FILE:dolrecomp>
+        "-DMODULE=${_flat}/fixture.rpl" "-DOUTPUT=${_flat}/report"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_native_report.cmake")
     foreach(_link fixed relocatable)
         set(_option)
         if(_link STREQUAL "relocatable")
@@ -337,6 +341,7 @@ if(CMAKE_SIZEOF_VOID_P EQUAL 8 AND NOT MSVC)
             COMMAND dolrecomp function-native-rpx "${_flat}/fixture.rpl" fixture "${_flat}/${_link}" ${_option}
             DEPENDS dolrecomp "${_flat}/fixture.rpl" VERBATIM)
         add_custom_target(native_flat_${_link} DEPENDS ${_sources})
+        add_dependencies(native_flat_${_link} native_flat_fixture)
         foreach(_access window checked)
             set(_test test_native_flat_${_link}_${_access})
             add_executable(${_test} tests/test_native_flat_execute.c ${_sources} src/backend/native_function_flat.c)

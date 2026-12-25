@@ -486,6 +486,52 @@ static bool write_report(Rpx* rpx, const char* directory) {
     return !fclose(out) && written;
 }
 
+/* Addresses of eight digits with commas between them, or `none`. */
+static bool read_accepted(const char* text, u32** accepted, size_t* count) {
+    *count = 0;
+    free(*accepted);
+    if (!(*accepted = malloc((strlen(text) / 9u + 1u) * sizeof(**accepted))))
+        return false;
+    if (!strcmp(text, "none"))
+        return true;
+    for (;; ++text) {
+        u32 address = 0;
+        for (unsigned digit = 0; digit < 8u; ++digit, ++text) {
+            const unsigned char c = (unsigned char)*text;
+            if (!isxdigit(c))
+                return false;
+            address = address << 4 | (u32)(isdigit(c) ? c - '0' : tolower(c) - 'a' + 10);
+        }
+        (*accepted)[(*count)++] = address;
+        if (!*text)
+            break;
+        if (*text != ',')
+            return false;
+    }
+    *count = sort_addresses(*accepted, *count);
+    return true;
+}
+
+/* Compares the places by address, so that a new one cannot take the place of
+ * one that is gone. */
+static bool check_accepted(const Rpx* rpx, const u32* accepted, size_t count, const char* directory) {
+    bool same = true;
+    for (size_t i = 0, k = 0; i < rpx->unentered_count || k < count;) {
+        const bool found = i < rpx->unentered_count && (k == count || rpx->unentered[i] <= accepted[k]);
+        const bool known = k < count && (i == rpx->unentered_count || accepted[k] <= rpx->unentered[i]);
+        if (found && !known)
+            fprintf(stderr, "%s: %08X has no entry and is not accepted\n", rpx->name, rpx->unentered[i]);
+        if (known && !found)
+            fprintf(stderr, "%s: %08X is accepted, but it is no place without an entry\n", rpx->name, accepted[k]);
+        same = same && found && known;
+        i += found;
+        k += known;
+    }
+    if (!same)
+        fprintf(stderr, "%s: see %s/native_report.txt\n", rpx->name, directory);
+    return same;
+}
+
 static bool emit_functions(const Rpx* rpx, const char* directory, FILE* manifest, FILE* catalog,
                            size_t* functions, unsigned* shards) {
     FILE* shard = NULL;
@@ -621,27 +667,28 @@ static bool emit_module(const Rpx* rpx, const char* directory, size_t* functions
 int dr_native_function_rpx_main(int argc, char** argv) {
     Rpx rpx = {0};
     bool usable = argc >= 5, gated = false;
-    size_t accepted = 0;
+    u32* accepted = NULL;
+    size_t accepted_count = 0;
     for (int i = 5; i < argc && usable; ++i) {
         if (!strcmp(argv[i], "--relocatable")) {
             rpx.relocatable = true;
-        } else if (!strcmp(argv[i], "--accept-unentered") && i + 1 < argc && isdigit((unsigned char)argv[i + 1][0])) {
-            char* end;
-            accepted = strtoul(argv[++i], &end, 10);
+        } else if (!strcmp(argv[i], "--accept-unentered") && i + 1 < argc) {
             gated = true;
-            usable = !*end;
+            usable = read_accepted(argv[++i], &accepted, &accepted_count);
         } else {
             usable = false;
         }
     }
     if (!usable) {
-        fprintf(stderr, "usage: %s function-native-rpx MODULE NAME OUTPUT_DIRECTORY [--relocatable] [--accept-unentered COUNT]\n",
+        fprintf(stderr, "usage: %s function-native-rpx MODULE NAME OUTPUT_DIRECTORY [--relocatable] [--accept-unentered none|ADDRESS,...]\n",
                 argv[0]);
+        free(accepted);
         return 1;
     }
     rpx.name = argv[3];
     if (!*rpx.name || strlen(rpx.name) > 63) {
         fprintf(stderr, "invalid native module name\n");
+        free(accepted);
         return 1;
     }
     rpx.suffix[0] = '_';
@@ -663,12 +710,8 @@ int dr_native_function_rpx_main(int argc, char** argv) {
                "%u imports, %zu operands; %u of %u text bytes covered\n",
                rpx.name, functions - stats.helpers, stats.helpers, shards, stats.jump_tables, stats.branch_tables, rpx.target_count,
                rpx.plan.import_count, rpx.operand_count, stats.covered_bytes, stats.text_bytes);
-    /* Exact, so that neither a new place nor a stale number goes unseen. */
-    if (ok && gated && rpx.unentered_count != accepted) {
-        fprintf(stderr, "%s: %zu places in the code have no entry, %zu are accepted: see %s/native_report.txt\n",
-                rpx.name, rpx.unentered_count, accepted, argv[4]);
-        ok = false;
-    }
+    if (ok && gated)
+        ok = check_accepted(&rpx, accepted, accepted_count, argv[4]);
     dr_ppc_set_unit_cycles(false);
     free(rpx.targets);
     free(rpx.fields);
@@ -677,6 +720,7 @@ int dr_native_function_rpx_main(int argc, char** argv) {
     free(rpx.interior);
     free(rpx.entered);
     free(rpx.unentered);
+    free(accepted);
     dr_discovery_notes_free(&rpx.notes);
     dr_native_symbols_free(&rpx.symbols);
     rpx_plan_free(&rpx.plan);
