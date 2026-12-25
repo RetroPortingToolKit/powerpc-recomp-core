@@ -10,27 +10,59 @@
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "line %d: %s\n", __LINE__, #x); return 1; } } while (0)
 
+static size_t name_bytes(const RpxPlan* plan) {
+    size_t bytes = 0;
+    for (u32 i = 0; i < plan->export_count; ++i)
+        bytes += strlen(plan->exports[i].name);
+    for (u32 i = 0; i < plan->import_count; ++i)
+        bytes += strlen(plan->imports[i].name) + strlen(plan->imports[i].library);
+    for (u32 i = 0; i < plan->section_count; ++i)
+        bytes += strlen(plan->sections[i].name);
+    return bytes;
+}
+
+/* What the generator does with an input before it looks at code: an accepted
+ * plan has to survive the link, and linking changes no name. */
 static bool plans(const char* path, const u8* bytes, size_t size) {
     RpxModule module;
     RpxPlan plan;
     if (!fx_write(path, bytes, size) || !rpx_module_load(&module, path))
         return false;
     const bool ok = rpx_plan_create(&plan, &module);
-    if (ok)
+    if (ok) {
+        const size_t names = name_bytes(&plan);
+        if (!rpx_module_link(&module, &plan) || name_bytes(&plan) != names) {
+            fprintf(stderr, "an accepted plan does not survive the link\n");
+            abort();
+        }
         rpx_plan_free(&plan);
+    }
     rpx_module_free(&module);
     return ok;
 }
 
-static bool refuses_word(const char* path, const Fx* f, size_t at, u32 value) {
+typedef struct { size_t at; u32 value; } Edit;
+
+static u8* edited(const Fx* f, const Edit* edits, size_t count) {
     u8* copy = malloc(f->file_size);
     if (!copy)
         abort();
     memcpy(copy, f->file, f->file_size);
-    write_be32(copy + at, value);
+    for (size_t i = 0; i < count; ++i)
+        write_be32(copy + edits[i].at, edits[i].value);
+    return copy;
+}
+
+static bool refuses(const char* path, const Fx* f, const Edit* edits, size_t count) {
+    u8* copy = edited(f, edits, count);
     const bool refused = !plans(path, copy, f->file_size);
     free(copy);
     return refused;
+}
+
+static bool refuses_word(const char* path, const Fx* f, size_t at, u32 value) {
+    const Edit edit = {at, value};
+    return refuses(path, f, &edit, 1);
 }
 
 /* The file offset of the relocation of a text address. */
@@ -193,18 +225,57 @@ static int check_patches(const Fx* f, RpxModule* module) {
 }
 
 #ifdef DOLRECOMP_HAVE_ZLIB
-/* The same module with its text stored as real modules store it. */
+/* A copy whose section is stored as real modules store it, behind the rest.
+ * *packed receives the size of the compressed bytes. */
+static u8* pack(const u8* bytes, size_t total, unsigned section, uLongf* packed) {
+    const u32 offset = read_be32(bytes + fx_header(section, 4)), size = read_be32(bytes + fx_header(section, 5));
+    *packed = compressBound(size);
+    u8* file = calloc(1, total + 4u + *packed);
+    if (!file)
+        abort();
+    memcpy(file, bytes, total);
+    write_be32(file + total, size);
+    if (compress2(file + total + 4u, packed, bytes + offset, size, 6) != Z_OK)
+        abort();
+    write_be32(file + fx_header(section, 2), read_be32(bytes + fx_header(section, 2)) | 0x08000000u);
+    write_be32(file + fx_header(section, 4), (u32)total);
+    write_be32(file + fx_header(section, 5), 4u + (u32)*packed);
+    return file;
+}
+
+/* A relocation may lie on the string table that holds the import names, over
+ * a terminator. The names are those of the file all the same, also in a plan
+ * that is made after the link. */
+static int check_names(const Fx* f, const char* path) {
+    const u32 strings = 0x10008000u;
+    const size_t rela = read_be32(f->file + fx_header(FX_SEC_RELA_FEXPORTS, 4));
+    const u32 name = read_be32(f->file + read_be32(f->file + fx_header(FX_SEC_SYMTAB, 4)) + FX_SYM_ADD * 16u);
+    const Edit edits[] = {
+        {fx_header(FX_SEC_STRTAB, 2), RPX_SHF_ALLOC}, {fx_header(FX_SEC_STRTAB, 3), strings},
+        {fx_header(FX_SEC_RELA_FEXPORTS, 7), FX_SEC_STRTAB}, {rela, strings + name + 6u}, {rela + 8u, 0x41414141u - FX_TEXT},
+    };
+    u8* plain = edited(f, edits, sizeof(edits) / sizeof(*edits));
+    uLongf packed;
+    u8* file = pack(plain, f->file_size, FX_SEC_STRTAB, &packed);
+    RpxModule module;
+    CHECK(fx_write(path, file, f->file_size + 4u + packed) && rpx_module_load(&module, path));
+    for (int pass = 0; pass < 2; ++pass) {
+        RpxPlan plan;
+        CHECK(rpx_plan_create(&plan, &module) && rpx_module_link(&module, &plan));
+        CHECK(read_be32(module.sections[FX_SEC_STRTAB].data + name + 6u) == 0x41414141u);
+        CHECK(!strcmp(plan.imports[0].name, "host_add") && !strcmp(module.symbols[FX_SYM_ADD].name, "host_add"));
+        rpx_plan_free(&plan);
+    }
+    rpx_module_free(&module);
+    free(plain);
+    free(file);
+    return 0;
+}
+
 static int check_compressed(const Fx* f, const char* path) {
     const u32 offset = read_be32(f->file + fx_header(FX_SEC_TEXT, 4)), size = read_be32(f->file + fx_header(FX_SEC_TEXT, 5));
-    uLongf packed = compressBound(size);
-    u8* file = calloc(1, f->file_size + 4u + packed);
-    CHECK(file);
-    memcpy(file, f->file, f->file_size);
-    write_be32(file + f->file_size, size);
-    CHECK(compress2(file + f->file_size + 4u, &packed, f->file + offset, size, 6) == Z_OK);
-    write_be32(file + fx_header(FX_SEC_TEXT, 2), 6u | 0x08000000u);
-    write_be32(file + fx_header(FX_SEC_TEXT, 4), (u32)f->file_size);
-    write_be32(file + fx_header(FX_SEC_TEXT, 5), 4u + (u32)packed);
+    uLongf packed;
+    u8* file = pack(f->file, f->file_size, FX_SEC_TEXT, &packed);
     RpxModule module;
     CHECK(fx_write(path, file, f->file_size + 4u + packed) && rpx_module_load(&module, path));
     CHECK(module.sections[FX_SEC_TEXT].size == size && !memcmp(module.sections[FX_SEC_TEXT].data, f->file + offset, size));
@@ -239,7 +310,7 @@ int main(int argc, char** argv) {
     rpx_plan_free(&plan);
     rpx_module_free(&module);
 #ifdef DOLRECOMP_HAVE_ZLIB
-    CHECK(!check_compressed(&f, path));
+    CHECK(!check_compressed(&f, path) && !check_names(&f, path));
 #endif
     /* Every truncation of the headers, and some of the contents. */
     for (size_t size = 0; size < f.file_size; size += size < 700 ? 1 : 997)
@@ -289,6 +360,13 @@ int main(int argc, char** argv) {
     const size_t export_rela = read_be32(f.file + fx_header(FX_SEC_RELA_FEXPORTS, 4));
     CHECK(refuses_word(path, &f, export_rela + 4u, FX_SYM_ADD << 8 | 1u));
     CHECK(refuses_word(path, &f, export_rela + 4u, FX_SYM_DATA << 8 | 1u));
+    /* Nothing else in the table is an address: neither a part of one, nor a
+     * name offset, the count or the names. */
+    const u32 table = 0xc0000000u, table_size = read_be32(f.file + fx_header(FX_SEC_FEXPORTS, 5));
+    const u32 no_address[] = {table, table + 4u, table + 12u, table + 18u, table + 24u, table + table_size - 4u};
+    for (size_t i = 0; i < sizeof(no_address) / sizeof(*no_address); ++i)
+        CHECK(refuses_word(path, &f, export_rela, no_address[i]));
+    CHECK(refuses_word(path, &f, export_rela + 4u, FX_SYM_TEXT << 8 | 4u));
     /* Random damage may or may not be valid; it must end in an answer. */
     u8* copy = malloc(f.file_size);
     CHECK(copy);

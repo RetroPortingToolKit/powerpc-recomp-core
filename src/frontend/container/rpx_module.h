@@ -6,8 +6,8 @@
  * relocations, imports and exports. rpx.h reads executable sections only.
  *
  * Section mapping and relocation rules follow Cemu src/Cafe/OS/RPL/rpl.cpp.
- * The input is never written; names and unmodified data point into buffers
- * owned by the module. */
+ * The input is never written. Names point into the stored bytes, which the
+ * module owns and which no patch or link changes. */
 #include "../../common/types.h"
 #include <stddef.h>
 
@@ -29,8 +29,10 @@ typedef struct {
     u32 type, flags, address;
     u32 size; /* after decompression */
     u32 link, info;
-    const u8* data; /* NULL without file contents */
-    u8* owned;
+    const u8* data;   /* NULL without file contents */
+    const u8* stored; /* the same before any change; never written, and what names point into */
+    u8* inflated;     /* `stored` of a compressed section */
+    u8* owned;        /* `data` once it differs from `stored` */
 } RpxSection;
 
 typedef struct {

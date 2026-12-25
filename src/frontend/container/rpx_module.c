@@ -22,11 +22,11 @@ static bool fail(const char* what, u32 at) {
 }
 
 static const char* name_at(const RpxSection* names, u32 offset) {
-    if (!names->data || offset >= names->size)
+    if (!names->stored || offset >= names->size)
         return NULL;
     const u32 left = names->size - offset;
     const u32 span = left < MAX_NAME ? left : MAX_NAME;
-    return memchr(names->data + offset, 0, span) ? (const char*)names->data + offset : NULL;
+    return memchr(names->stored + offset, 0, span) ? (const char*)names->stored + offset : NULL;
 }
 
 static bool read_file(RpxModule* module, const char* path) {
@@ -61,21 +61,22 @@ static bool decode_section(RpxModule* module, RpxSection* section, u32 offset, u
             if (size > MAX_SECTION || *total + size > MAX_INFLATED)
                 return fail("section exceeds its size budget", section->address);
 #ifdef DOLRECOMP_HAVE_ZLIB
-            section->owned = malloc(size ? size : 1u);
+            section->inflated = malloc(size ? size : 1u);
             uLongf written = size;
-            if (!section->owned)
+            if (!section->inflated)
                 return fail("section does not fit in memory", section->address);
             uLong used = section->size - 4u;
-            if (uncompress2(section->owned, &written, section->data + 4, &used) != Z_OK ||
+            if (uncompress2(section->inflated, &written, section->data + 4, &used) != Z_OK ||
                 written != size || used != section->size - 4u)
                 return fail("compressed section is damaged", section->address);
-            section->data = section->owned;
+            section->data = section->inflated;
             section->size = size;
 #else
             return fail("section is compressed and this build has no zlib", section->address);
 #endif
         }
     }
+    section->stored = section->data;
     *total += section->size;
     return *total <= MAX_INFLATED || fail("sections exceed their size budget", section->address);
 }
@@ -207,8 +208,10 @@ bool rpx_module_load(RpxModule* module, const char* path) {
 }
 
 void rpx_module_free(RpxModule* module) {
-    for (u32 i = 0; i < module->section_count; ++i)
+    for (u32 i = 0; i < module->section_count; ++i) {
+        free(module->sections[i].inflated);
         free(module->sections[i].owned);
+    }
     free(module->sections);
     free(module->symbols);
     free(module->relocations);
@@ -230,7 +233,7 @@ const RpxSection* rpx_module_section_at(const RpxModule* module, u32 address) {
     return NULL;
 }
 
-/* Gives a section bytes of its own to change; the file stays as it was read. */
+/* Gives a section bytes of its own to change; the stored ones stay. */
 static bool own_section(RpxSection* section) {
     if (section->owned)
         return true;
@@ -558,9 +561,13 @@ static bool place_exports(RpxPlan* plan, const RpxModule* module) {
     for (u32 i = 0; i < plan->relocation_count; ++i) {
         const RpxPlanRelocation* r = &plan->relocations[i];
         const RpxSection* table = &module->sections[plan->sections[r->section].source];
-        if (table->type != RPX_SHT_EXPORTS || r->kind != RPX_R_ADDR32 || r->offset < 8u || (r->offset & 7u) ||
-            r->offset / 8u - 1u >= read_be32(table->data))
+        if (table->type != RPX_SHT_EXPORTS)
             continue;
+        if (r->kind != RPX_R_ADDR32 || r->offset < 8u || (r->offset & 7u) ||
+            r->offset / 8u - 1u >= read_be32(table->data)) {
+            free(first);
+            return fail("export table relocation is not on an address", plan->sections[r->section].original + r->offset);
+        }
         /* No section holds the last address: another module's symbol is refused below. */
         plan->exports[first[r->section] + r->offset / 8u - 1u].original = r->import >= 0 ? UINT32_MAX : relocated_value(r);
     }
