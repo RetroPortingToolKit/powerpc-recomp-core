@@ -49,6 +49,12 @@ typedef struct {
     /* Flat ABI: every instruction is an interior entry point, for code that is
      * entered anywhere. */
     bool enter_anywhere;
+    /* Flat ABI: the addresses, sorted, that the module names although no
+     * function starts there. `entered` is as long and receives for each inside
+     * this function whether it is an interior entry point. */
+    const u32* interior;
+    size_t interior_count;
+    u8* entered;
 } DrNativeEmission;
 
 /* Emit one host function. The caller writes the ABI include and supplies

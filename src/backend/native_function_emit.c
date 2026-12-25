@@ -1117,6 +1117,9 @@ bool dr_emit_native_function(FILE* out, const DrNativeSymbols* symbols,
         for (u32 i = 0; i < count; ++i)
             if (leaders[i] & ENTRY_POINT)
                 points[point_count++] = function->address + i*4u;
+        for (size_t i = first_interior(emission, function->address);
+             i < emission->interior_count && emission->interior[i] - function->address < function->size; ++i)
+            emission->entered[i] = (leaders[(emission->interior[i] - function->address)/4u] & ENTRY_POINT) != 0;
     }
     const bool saving_thread=emission->thread_save_site>=function->address &&
         emission->thread_save_site-function->address<function->size;

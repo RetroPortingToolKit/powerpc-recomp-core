@@ -20,6 +20,12 @@
  * compilation serves every load address. */
 enum { SHARD_WORDS = 1024 };
 
+typedef enum { NAMED_BY_DATA, NAMED_BY_CODE, NAMED_BY_BRANCH, NAMED_BY_CALL, NAMED_BY_TABLE } ReferenceKind;
+typedef struct {
+    u32 target, site;
+    ReferenceKind kind;
+} Reference;
+
 typedef struct {
     RpxModule module;
     RpxPlan plan;
@@ -32,6 +38,12 @@ typedef struct {
     char suffix[80];
     bool relocatable;
     size_t* gates; /* per symbol, the entry that holds it */
+    DrDiscoveryNotes notes;
+    Reference* references; /* to code without an entry, by target */
+    size_t reference_count, reference_capacity;
+    u32* interior; /* the targets, sorted */
+    u8* entered;   /* and whether the host can enter there */
+    size_t interior_count;
 } Rpx;
 
 static u64 digest(const u8* bytes, u32 size) {
@@ -71,7 +83,7 @@ static bool discover(Rpx* rpx, DrDiscoveryStats* stats) {
     u32* loaded = malloc((plan->word_count + 1u) * sizeof(*loaded));
     bool ok = text && data && entries && pointers && loaded;
     DrDiscoveryInput input = {.text = text, .data = data, .entries = entries, .pointers = pointers, .loaded = loaded,
-                              .relocated = true, .branch_tables = true};
+                              .relocated = true, .branch_tables = true, .notes = &rpx->notes};
     if (ok) {
         for (u32 i = 0; i < plan->section_count; ++i) {
             const RpxSection* section = &rpx->module.sections[plan->sections[i].source];
@@ -236,6 +248,200 @@ static bool number_entries(Rpx* rpx) {
     return true;
 }
 
+/* --- code that is named without an entry --------------------------------- */
+
+static bool refer(Rpx* rpx, u32 target, u32 site, ReferenceKind kind) {
+    const RpxSection* section = (target & 3u) ? NULL : rpx_module_section_at(&rpx->module, target);
+    const DrNativeSymbol* s = dr_native_symbol_at(&rpx->symbols, target);
+    if (!section || !rpx_section_is_code(section) || (s && has_entry(s)))
+        return true;
+    if (rpx->reference_count == rpx->reference_capacity) {
+        const size_t next = rpx->reference_capacity ? rpx->reference_capacity * 2u : 256u;
+        Reference* references = realloc(rpx->references, next * sizeof(*references));
+        if (!references)
+            return false;
+        rpx->references = references;
+        rpx->reference_capacity = next;
+    }
+    rpx->references[rpx->reference_count++] = (Reference){target, site, kind};
+    return true;
+}
+
+static int compare_reference(const void* lhs, const void* rhs) {
+    const Reference *a = lhs, *b = rhs;
+    if (a->target != b->target)
+        return a->target < b->target ? -1 : 1;
+    if (a->kind != b->kind)
+        return a->kind < b->kind ? -1 : 1;
+    return a->site < b->site ? -1 : a->site > b->site;
+}
+
+/* Whether the word is an entry of a recovered table: its function goes there
+ * by itself. */
+static bool in_jump_table(const Rpx* rpx, u32 address) {
+    size_t first = 0, end = rpx->symbols.count;
+    while (first < end) {
+        const size_t middle = first + (end - first) / 2u;
+        if (rpx->symbols.entries[middle].address <= address)
+            first = middle + 1u;
+        else
+            end = middle;
+    }
+    const DrNativeSymbol* s = first ? &rpx->symbols.entries[first - 1u] : NULL;
+    return s && is_jump_table(s) && address - s->address < s->size;
+}
+
+static bool refer_relocations(Rpx* rpx) {
+    const RpxPlan* plan = &rpx->plan;
+    for (u32 i = 0; i < plan->relocation_count; ++i) {
+        const RpxPlanRelocation* r = &plan->relocations[i];
+        if (r->import >= 0 || r->kind == RPX_R_REL24 || r->kind >= RPX_R_REL16_HA || r->symbol_section < 0)
+            continue;
+        const u32 site = plan->sections[r->section].original + r->offset, target = r->symbol_value + (u32)r->addend;
+        const bool code = rpx_section_is_code(&rpx->module.sections[plan->sections[r->section].source]);
+        if (!code && in_jump_table(rpx, site))
+            continue;
+        if (code && r->kind != RPX_R_ADDR32) {
+            const u8* word = image_bytes(&rpx->module, site & ~3u, 4u);
+            const DrNativeSymbol* s = dr_native_symbol_at(&rpx->symbols, target);
+            if (r->kind != RPX_R_ADDR16_LO || !word || !dr_discovery_forms_address(read_be32(word)) ||
+                (s && s->kind == DR_NATIVE_BRANCH_TABLE))
+                continue;
+        }
+        if (!refer(rpx, target, site, code ? NAMED_BY_CODE : NAMED_BY_DATA))
+            return false;
+    }
+    return true;
+}
+
+static bool refer_branches(Rpx* rpx, const DrNativeSymbol* s) {
+    const u8* code = image_bytes(&rpx->module, s->address, s->size);
+    size_t field = lower_field(rpx, s->address);
+    for (u32 offset = 0; code && offset < s->size; offset += 4u) {
+        const u32 address = s->address + offset;
+        while (field < rpx->field_count && rpx->fields[field].address < address)
+            ++field;
+        if (field < rpx->field_count && rpx->fields[field].address == address &&
+            (rpx->fields[field].kind == DR_NATIVE_IMPORT24 || rpx->fields[field].kind == DR_NATIVE_LOADED))
+            continue;
+        const PPCInst in = ppc_decode(read_be32(code + offset), address);
+        const DrNativeTransfer edge = dr_native_transfer(&rpx->symbols, s, &in);
+        if ((edge.kind == DR_NATIVE_UNBOUND || edge.kind == DR_NATIVE_CALL_INTERIOR) &&
+            !refer(rpx, edge.target, address, in.lk ? NAMED_BY_CALL : NAMED_BY_BRANCH))
+            return false;
+    }
+    return code != NULL;
+}
+
+/* A function reaches all cases of a table when they lie in it. */
+static bool refer_cases(Rpx* rpx, const DrNativeSymbol* s) {
+    const u8* words = image_bytes(&rpx->module, s->address, s->size);
+    const DrNativeSymbol* owner = words ? dr_native_function_containing(&rpx->symbols, jump_table_target(s, words, 0)) : NULL;
+    for (u32 offset = 0; words && offset < s->size; offset += 4u) {
+        const u32 target = jump_table_target(s, words, offset);
+        if ((!owner || target - owner->address >= owner->size) && !refer(rpx, target, s->address + offset, NAMED_BY_TABLE))
+            return false;
+    }
+    return words != NULL;
+}
+
+/* Every place in the code that the module names and that is no function start.
+ * Unless the function around it can be entered there, the interpreter runs it. */
+static bool collect_references(Rpx* rpx) {
+    bool ok = refer_relocations(rpx);
+    for (size_t i = 0; i < rpx->symbols.count && ok; ++i) {
+        const DrNativeSymbol* s = &rpx->symbols.entries[i];
+        if (s->kind == DR_NATIVE_FUNCTION)
+            ok = refer_branches(rpx, s);
+        else if (is_jump_table(s))
+            ok = refer_cases(rpx, s);
+    }
+    rpx->interior = malloc((rpx->reference_count + 1u) * sizeof(*rpx->interior));
+    rpx->entered = calloc(rpx->reference_count + 1u, 1);
+    if (!ok || !rpx->interior || !rpx->entered)
+        return false;
+    if (rpx->reference_count)
+        qsort(rpx->references, rpx->reference_count, sizeof(*rpx->references), compare_reference);
+    size_t count = 0;
+    for (size_t i = 0; i < rpx->reference_count; ++i) {
+        const Reference* r = &rpx->references[i];
+        if (count && !compare_reference(&rpx->references[count - 1u], r))
+            continue; /* a relocation may be there twice */
+        if (!rpx->interior_count || rpx->interior[rpx->interior_count - 1u] != r->target)
+            rpx->interior[rpx->interior_count++] = r->target;
+        rpx->references[count++] = *r;
+    }
+    rpx->reference_count = count;
+    return true;
+}
+
+static void list_references(FILE* out, const Rpx* rpx, bool entered, size_t places, size_t sites) {
+    static const char* const kinds[] = {"data", "code", "branch", "call", "table"};
+    for (size_t i = 0, r = 0; i < rpx->interior_count; ++i) {
+        const u32 target = rpx->interior[i];
+        const size_t first = r;
+        while (r < rpx->reference_count && rpx->references[r].target == target)
+            ++r;
+        if ((rpx->entered[i] != 0) != entered || !places)
+            continue;
+        --places;
+        const DrNativeSymbol* s = dr_native_function_containing(&rpx->symbols, target);
+        fprintf(out, "  %08X in ", target);
+        if (s)
+            fprintf(out, "%08X", s->address);
+        else
+            fputs("no function", out);
+        for (size_t n = first; n < r && n - first < sites; ++n)
+            fprintf(out, "%s %s %08X", n == first ? ", from" : ",", kinds[rpx->references[n].kind], rpx->references[n].site);
+        if (r - first > sites)
+            fprintf(out, " and %zu more", r - first - sites);
+        fputc('\n', out);
+    }
+}
+
+static void list_switches(FILE* out, const Rpx* rpx, size_t places) {
+    for (size_t i = 0; i < rpx->notes.open_switch_count && i < places; ++i) {
+        const DrNativeSymbol* s = dr_native_function_containing(&rpx->symbols, rpx->notes.open_switches[i]);
+        fprintf(out, "  %08X in %08X, a switch whose table was not found\n", rpx->notes.open_switches[i], s ? s->address : 0u);
+    }
+}
+
+/* Writes native_report.txt, and the start of what nothing can enter to stdout.
+ * `total` is the number of such places: addresses, and switches whose cases
+ * are not known. */
+static bool write_report(const Rpx* rpx, const char* directory, size_t* total) {
+    enum { LOGGED_PLACES = 16, LOGGED_SITES = 4 };
+    size_t closed = 0;
+    for (size_t i = 0; i < rpx->interior_count; ++i)
+        closed += !rpx->entered[i];
+    *total = closed + rpx->notes.open_switch_count;
+    FILE* out = dr_native_open_output(directory, "native_report.txt");
+    if (!out)
+        return false;
+    fprintf(out, "%s\n\n%zu places without an entry: %zu addresses that the module names, %zu switches\n",
+            rpx->name, *total, closed, rpx->notes.open_switch_count);
+    list_references(out, rpx, false, SIZE_MAX, SIZE_MAX);
+    list_switches(out, rpx, SIZE_MAX);
+    fprintf(out, "\n%zu addresses entered inside a function\n", rpx->interior_count - closed);
+    list_references(out, rpx, true, SIZE_MAX, SIZE_MAX);
+    /* Correct, but the host stack unwinds each time. */
+    fprintf(out, "\n%zu functions that run into the next one\n", rpx->notes.runs_on_count);
+    for (size_t i = 0; i < rpx->notes.runs_on_count; ++i) {
+        const u32 last = rpx->notes.runs_on[i];
+        const DrNativeSymbol* s = dr_native_function_containing(&rpx->symbols, last);
+        const u8* word = image_bytes(&rpx->module, last, 4u);
+        fprintf(out, "  %08X into %08X%s\n", s ? s->address : last, last + 4u,
+                word && ppc_decode(read_be32(word), last).lk ? ", behind a call" : "");
+    }
+    printf("%s: %zu places without an entry (%zu addresses, %zu switches), %zu addresses entered inside a function, "
+           "%zu functions that run into the next one\n",
+           rpx->name, *total, closed, rpx->notes.open_switch_count, rpx->interior_count - closed, rpx->notes.runs_on_count);
+    list_references(stdout, rpx, false, LOGGED_PLACES, LOGGED_SITES);
+    list_switches(stdout, rpx, LOGGED_PLACES);
+    const bool written = !ferror(out);
+    return !fclose(out) && written;
+}
+
 static bool emit_functions(const Rpx* rpx, const char* directory, FILE* manifest, FILE* catalog,
                            size_t* functions, unsigned* shards) {
     FILE* shard = NULL;
@@ -269,6 +475,7 @@ static bool emit_functions(const Rpx* rpx, const char* directory, FILE* manifest
             .relocation_count = lower_field(rpx, s->address + s->size) - field,
             .flat = true, .index = rpx->gates[i], .symbol_suffix = rpx->suffix,
             .symbol_gates = rpx->gates, .enter_anywhere = s->kind != DR_NATIVE_FUNCTION,
+            .interior = rpx->interior, .interior_count = rpx->interior_count, .entered = rpx->entered,
         };
         const u8* code = image_bytes(&rpx->module, s->address, s->size);
         const DrNativeSymbol body = {s->address, s->size, DR_NATIVE_FUNCTION, 0};
@@ -369,10 +576,23 @@ static bool emit_module(const Rpx* rpx, const char* directory, size_t* functions
 
 int dr_native_function_rpx_main(int argc, char** argv) {
     Rpx rpx = {0};
-    if (argc == 6 && !strcmp(argv[5], "--relocatable"))
-        rpx.relocatable = true;
-    else if (argc != 5) {
-        fprintf(stderr, "usage: %s function-native-rpx MODULE NAME OUTPUT_DIRECTORY [--relocatable]\n", argv[0]);
+    bool usable = argc >= 5, gated = false;
+    size_t accepted = 0;
+    for (int i = 5; i < argc && usable; ++i) {
+        if (!strcmp(argv[i], "--relocatable")) {
+            rpx.relocatable = true;
+        } else if (!strcmp(argv[i], "--accept-unentered") && i + 1 < argc && isdigit((unsigned char)argv[i + 1][0])) {
+            char* end;
+            accepted = strtoul(argv[++i], &end, 10);
+            gated = true;
+            usable = !*end;
+        } else {
+            usable = false;
+        }
+    }
+    if (!usable) {
+        fprintf(stderr, "usage: %s function-native-rpx MODULE NAME OUTPUT_DIRECTORY [--relocatable] [--accept-unentered COUNT]\n",
+                argv[0]);
         return 1;
     }
     rpx.name = argv[3];
@@ -386,22 +606,33 @@ int dr_native_function_rpx_main(int argc, char** argv) {
     /* Espresso work is counted in instructions. */
     dr_ppc_set_unit_cycles(true);
     DrDiscoveryStats stats = {0};
-    size_t functions = 0;
+    size_t functions = 0, unentered = 0;
     unsigned shards = 0;
-    const bool ok = rpx_module_load(&rpx.module, argv[2]) && rpx_plan_create(&rpx.plan, &rpx.module) &&
+    bool ok = rpx_module_load(&rpx.module, argv[2]) && rpx_plan_create(&rpx.plan, &rpx.module) &&
                     rpx_module_link(&rpx.module, &rpx.plan) && discover(&rpx, &stats) &&
-                    collect_targets(&rpx) && collect_fields(&rpx) && number_entries(&rpx) && make_dir_tree(argv[4]) &&
-                    emit_module(&rpx, argv[4], &functions, &shards);
+                    collect_targets(&rpx) && collect_fields(&rpx) && number_entries(&rpx) && collect_references(&rpx) &&
+                    make_dir_tree(argv[4]) && emit_module(&rpx, argv[4], &functions, &shards) &&
+                    write_report(&rpx, argv[4], &unentered);
     if (ok)
         printf("%s: %zu functions and %zu register helpers in %u sources, "
                "%zu jump tables, %zu branch tables, %zu switch targets, "
                "%u imports, %zu operands; %u of %u text bytes covered\n",
                rpx.name, functions - stats.helpers, stats.helpers, shards, stats.jump_tables, stats.branch_tables, rpx.target_count,
                rpx.plan.import_count, rpx.operand_count, stats.covered_bytes, stats.text_bytes);
+    /* Exact, so that neither a new place nor a stale number goes unseen. */
+    if (ok && gated && unentered != accepted) {
+        fprintf(stderr, "%s: %zu places in the code have no entry, %zu are accepted: see %s/native_report.txt\n",
+                rpx.name, unentered, accepted, argv[4]);
+        ok = false;
+    }
     dr_ppc_set_unit_cycles(false);
     free(rpx.targets);
     free(rpx.fields);
     free(rpx.gates);
+    free(rpx.references);
+    free(rpx.interior);
+    free(rpx.entered);
+    dr_discovery_notes_free(&rpx.notes);
     dr_native_symbols_free(&rpx.symbols);
     rpx_plan_free(&rpx.plan);
     rpx_module_free(&rpx.module);

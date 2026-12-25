@@ -377,6 +377,19 @@ static void emit_flat_import(FILE* out, const PPCInst* in, u32 import, const Nat
     emit_flat_call(out, in, callee, regs);
 }
 
+/* The first named interior address that is not below this one. */
+static size_t first_interior(const DrNativeEmission* emission, u32 address) {
+    size_t first = 0, end = emission->interior_count;
+    while (first < end) {
+        const size_t middle = first + (end - first)/2u;
+        if (emission->interior[middle] < address)
+            first = middle + 1u;
+        else
+            end = middle;
+    }
+    return first;
+}
+
 static void emit_flat_transfer(FILE* out, const PPCInst* in, const DrNativeSymbols* symbols, DrNativeTransfer edge,
                                const DrNativeEmission* emission, const NativeRegisters* regs) {
     if (edge.kind == DR_NATIVE_SAVE_RESTORE && fpr_helper(edge.symbol))
