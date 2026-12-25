@@ -292,6 +292,42 @@ static int check_compressed(const Fx* f, const char* path) {
 }
 #endif
 
+/* A section without file contents belongs to the module like any other: its
+ * bytes start as zero, not as a return. */
+static int check_thunk_places(const Fx* f, const char* path) {
+    const u32 site = f->call_import + 4u, zeroed = FX_TEXT + 0x10000u;
+    const size_t import = read_be32(f->file + fx_header(FX_SEC_TEXT, 4)) + (site - FX_TEXT);
+    Edit call[] = {{fx_header(FX_SEC_BSS, 2), 7u}, {fx_header(FX_SEC_BSS, 3), zeroed}, {import, FX_BL(site, zeroed)}};
+    CHECK(!refuses(path, f, call, 2) && refuses(path, f, call, 3));
+    call[2].value = FX_BL(site, zeroed + 0x3cu);
+    CHECK(refuses(path, f, call, 3));
+    call[2].value = FX_BL(site, zeroed + 0x40u);
+    CHECK(!refuses(path, f, call, 3));
+    call[2].value = FX_BL(site, zeroed - 4u);
+    CHECK(!refuses(path, f, call, 3));
+
+    /* All data directly behind the thunk, and a function import that is only
+     * referred to by address: its thunk has to pass over the data. */
+    const u32 rodata = f->thunk + 4u, data = rodata + read_be32(f->file + fx_header(FX_SEC_RODATA, 5)), bss = data + 8u;
+    const Edit low[] = {
+        {fx_header(FX_SEC_RELA_RODATA, 1), 0}, {fx_header(FX_SEC_RODATA, 3), rodata},
+        {fx_header(FX_SEC_DATA, 3), data}, {fx_header(FX_SEC_BSS, 3), bss},
+        {read_be32(f->file + fx_header(FX_SEC_DEXPORTS, 4)) + 8u, data},
+        {read_be32(f->file + fx_header(FX_SEC_SYMTAB, 4)) + FX_SYM_VALUE * 16u + 12u, 2u << 24 | FX_SEC_DIMPORT},
+    };
+    u8* copy = edited(f, low, sizeof(low) / sizeof(*low));
+    RpxModule module;
+    RpxPlan plan;
+    CHECK(fx_write(path, copy, f->file_size) && rpx_module_load(&module, path) && rpx_plan_create(&plan, &module));
+    CHECK(plan.thunk_count == 2 && plan.thunks[0].original == f->thunk && plan.thunks[0].import == 0);
+    CHECK(plan.thunks[1].original == bss + 0x40u && plan.thunks[1].import == 1);
+    CHECK(plan.regions[RPX_REGION_CODE].size == bss + 0x44u - FX_TEXT);
+    rpx_plan_free(&plan);
+    rpx_module_free(&module);
+    free(copy);
+    return 0;
+}
+
 int main(int argc, char** argv) {
     static Fx f;
     fx_build(&f);
@@ -356,6 +392,7 @@ int main(int argc, char** argv) {
     CHECK(refuses_word(path, &f, import, FX_BL(site, end - 4u)) && !refuses_word(path, &f, import, FX_BL(site, end)));
     /* Two imports cannot share one: its address stands for a single one. */
     CHECK(refuses_word(path, &f, text_reloc(&f, site) + 4u, FX_SYM_VALUE << 8 | 10u));
+    CHECK(!check_thunk_places(&f, path));
     /* An export is an address of this module, by its relocation too. */
     const size_t export_rela = read_be32(f.file + fx_header(FX_SEC_RELA_FEXPORTS, 4));
     CHECK(refuses_word(path, &f, export_rela + 4u, FX_SYM_ADD << 8 | 1u));

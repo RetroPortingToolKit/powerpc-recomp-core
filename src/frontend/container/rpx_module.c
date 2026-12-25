@@ -424,14 +424,15 @@ static bool allowed_field(const RpxSection* section, const RpxRelocation* reloca
     }
 }
 
-/* Whether the module itself supplies any byte of the word at an address. */
-static bool supplied(const RpxPlan* plan, u32 address) {
+/* The loaded section, with or without file contents, that the word at an
+ * address touches, or NULL. */
+static const RpxPlanSection* section_over(const RpxPlan* plan, u32 address) {
     for (u32 i = 0; i < plan->section_count; ++i) {
         const RpxPlanSection* s = &plan->sections[i];
-        if (s->initialized && address < (u64)s->original + s->initialized && (u64)address + 4u > s->original)
-            return true;
+        if (address < (u64)s->original + s->size && (u64)address + 4u > s->original)
+            return s;
     }
-    return false;
+    return NULL;
 }
 
 /* The loader writes a return over a thunk and gives its address out as the
@@ -440,8 +441,8 @@ static bool add_thunk(RpxPlan* plan, u32 address, u32 import) {
     for (u32 i = 0; i < plan->thunk_count; ++i)
         if (plan->thunks[i].original == address)
             return plan->thunks[i].import == import || fail("import thunk has two owners", address);
-    if (supplied(plan, address))
-        return fail("import thunk lies on bytes of the module", address);
+    if (section_over(plan, address))
+        return fail("import thunk lies in a section of the module", address);
     plan->thunks[plan->thunk_count++] = (RpxPlanThunk){address, import};
     return true;
 }
@@ -626,12 +627,16 @@ static bool plan_spare_thunks(RpxPlan* plan) {
     for (u32 i = 0; i < plan->import_count && ok; ++i) {
         if (plan->imports[i].data || used[i])
             continue;
-        const u32 offset = (code->size + 3u) & ~3u;
+        /* Data may lie directly behind the code. */
+        u64 offset = ((u64)code->size + 3u) & ~(u64)3u;
+        const RpxPlanSection* s;
+        while (offset <= MAX_REGION - 4u && (s = section_over(plan, code->original + (u32)offset)) != NULL)
+            offset = ((u64)s->original + s->size - code->original + 3u) & ~(u64)3u;
         if (offset > MAX_REGION - 4u) {
             ok = fail("import entries exceed the code region", code->original);
         } else {
-            plan->thunks[plan->thunk_count++] = (RpxPlanThunk){code->original + offset, i};
-            code->size = offset + 4u;
+            plan->thunks[plan->thunk_count++] = (RpxPlanThunk){code->original + (u32)offset, i};
+            code->size = (u32)offset + 4u;
         }
     }
     free(used);
