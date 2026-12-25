@@ -13,8 +13,9 @@
  * from its start before the next boundary, including recovered switch
  * tables. Jump-table words are never taken as code pointers. Code no
  * boundary reaches starts a function of its own, so every instruction in
- * the text sections is emitted natively. The passes repeat until the
- * boundary set stops changing. */
+ * the text sections is emitted natively. Words inside an extent that control
+ * flow does not reach belong to it only as long as no code address names
+ * them. The passes repeat until the boundary set stops changing. */
 
 #define MAX_PASSES 64
 #define TABLE_SEARCH_WORDS 32
@@ -54,6 +55,8 @@ typedef struct {
     u8* origin;
     u32* stamp;
     u32* extent; /* size for a boundary that starts a function, else 0 */
+    u8* tail;    /* the unreached words that walk added at the end of it */
+    u32 first_stamp; /* of the last pass; a lower one is a word it did not reach */
     Table* tables;
     size_t table_count, table_capacity;
     Table* branch_tables; /* by address */
@@ -62,6 +65,12 @@ typedef struct {
     size_t helper_count;
     U32List work;
 } Image;
+
+enum {
+    COVERED_REACHED = 1,
+    COVERED_INSIDE, /* unreached, before reached code of the same function */
+    COVERED_TAIL,   /* unreached, at its end */
+};
 
 enum {
     ORIGIN_ENTRY = 1u << 0,
@@ -178,6 +187,32 @@ static bool entry_shape(const Image* image, u32 address) {
     return read_word(image, address - 4u, &previous) && (previous == 0 || is_terminator(previous));
 }
 
+static bool is_prologue(u32 raw) {
+    if (raw == 0x7C0802A6u) /* mflr r0 */
+        return true;
+    /* stwu r1,-n(r1) */
+    return (raw & 0xFFFF0000u) == 0x94210000u && (raw & 0x8000u);
+}
+
+/* Whether a relocated word with this address makes it a function start although
+ * the word before it is not what entry_shape asks for: it begins with a
+ * prologue, it is aligned with nops, or the function before it ends in `b $+4`.
+ * Too weak where any data word that looks like an address counts. */
+static bool pointed_start(const Image* image, u32 address) {
+    u32 raw, previous = 0;
+    const Range* r = find_range(image->text, image->text_count, address);
+    if (!r || !read_word(image, address, &raw) || !is_code(raw, address))
+        return false;
+    if (is_prologue(raw))
+        return true;
+    u32 a = address;
+    while (a > r->address && read_word(image, a - 4u, &previous) && previous == 0x60000000u)
+        a -= 4u;
+    if (a == address)
+        return a > r->address && previous == 0x48000004u;
+    return a == r->address || !previous || is_terminator(previous);
+}
+
 /* Green Hills restores registers through r11 in shared runs, entered by a
  * tail branch at the first register a function saved. */
 static bool restores_from_r11(u32 raw) {
@@ -189,13 +224,6 @@ static bool restore_entry(const Image* image, u32 address) {
     return image->branch_forms && find_range(image->text, image->text_count, address) &&
            read_word(image, address, &raw) && read_word(image, address - 4u, &previous) &&
            restores_from_r11(previous) && (restores_from_r11(raw) || raw == 0x800B0004u);
-}
-
-static bool is_prologue(u32 raw) {
-    if (raw == 0x7C0802A6u) /* mflr r0 */
-        return true;
-    /* stwu r1,-n(r1) */
-    return (raw & 0xFFFF0000u) == 0x94210000u && (raw & 0x8000u);
 }
 
 /* --- register save/restore helpers ------------------------------------- */
@@ -518,10 +546,11 @@ static const Table* branch_table_containing(const Image* image, u32 address) {
 /* --- extents ---------------------------------------------------------- */
 
 /* Walks the function at start up to limit; returns its size (0 if its first
- * instruction is not code). Tail-branch targets outside it become boundary
- * candidates. */
-static u32 walk(Image* image, u32 start, u32 limit, u32 mark, bool* changed) {
+ * instruction is not code) and how many words at its end are unreached.
+ * Tail-branch targets outside it become boundary candidates. */
+static u32 walk(Image* image, u32 start, u32 limit, u32 mark, bool* changed, u8* unreached) {
     image->work.count = 0;
+    *unreached = 0;
     if (!push(&image->work, start))
         return 0;
     u32 end = start;
@@ -583,7 +612,8 @@ static u32 walk(Image* image, u32 start, u32 limit, u32 mark, bool* changed) {
     }
     /* CodeWarrior ends a function whose last block branches back with an
      * unreachable `blr`. Keep it in the body when it is all that remains
-     * before the next boundary. */
+     * before the next boundary. The same words can be a small function behind
+     * a tail call or an adjusting thunk, so a code address still claims them. */
     u32 last = 0;
     if (end > start && limit - end <= 8u && read_word(image, end - 4u, &last) &&
         (last >> 26) == 18u && !(last & 3u)) {
@@ -592,8 +622,10 @@ static u32 walk(Image* image, u32 start, u32 limit, u32 mark, bool* changed) {
             u32 raw;
             tail = read_word(image, a, &raw) && is_code(raw, a) && (a + 4u < limit || raw == 0x4E800020u);
         }
-        if (tail)
+        if (tail) {
+            *unreached = (u8)((limit - end) / 4u);
             end = limit;
+        }
     }
     return end - start;
 }
@@ -601,15 +633,18 @@ static u32 walk(Image* image, u32 start, u32 limit, u32 mark, bool* changed) {
 /* Walks every seed in mask, bounded by the next seed in mask or helper. */
 static bool compute_extents(Image* image, u8 mask, bool* changed) {
     static u32 generation;
+    image->first_stamp = generation + 1u;
     for (size_t t = 0; t < image->text_count; ++t) {
         const Range* r = &image->text[t];
         for (u32 a = r->address; a < r->address + r->size; a += 4u) {
             const u32 index = text_index(image, a);
             image->extent[index] = 0;
+            image->tail[index] = 0;
             if (!(image->origin[index] & mask))
                 continue;
             ++generation;
-            image->extent[index] = walk(image, a, next_boundary(image, a, mask | ORIGIN_HELPER), generation, changed);
+            image->extent[index] = walk(image, a, next_boundary(image, a, mask | ORIGIN_HELPER), generation, changed,
+                                        &image->tail[index]);
         }
     }
     return true;
@@ -619,11 +654,14 @@ static void mark_coverage(Image* image, u8* covered) {
     memset(covered, 0, image->text_words);
     for (size_t i = 0; i < image->helper_count; ++i) {
         const u32 first = text_index(image, image->helpers[i].address);
-        memset(covered + first, 1, image->helpers[i].size / 4u);
+        memset(covered + first, COVERED_REACHED, image->helpers[i].size / 4u);
     }
-    for (u32 i = 0; i < image->text_words; ++i)
-        if (image->extent[i])
-            memset(covered + i, 1, image->extent[i] / 4u);
+    for (u32 i = 0; i < image->text_words; ++i) {
+        const u32 words = image->extent[i] / 4u, body = words - image->tail[i];
+        for (u32 n = 0; n < body; ++n)
+            covered[i + n] = image->stamp[i + n] >= image->first_stamp ? COVERED_REACHED : COVERED_INSIDE;
+        memset(covered + i + body, COVERED_TAIL, image->tail[i]);
+    }
 }
 
 /* --- seeding passes --------------------------------------------------- */
@@ -667,16 +705,25 @@ static void probe_uncovered_switches(Image* image, const u8* covered) {
     }
 }
 
-/* Code addresses stored in data, outside every known function body. */
+/* Code addresses stored in data, outside every known function body or in the
+ * unreached words at the end of one. A word that the loader relocates to a code
+ * address is stronger evidence: from data it also names a function inside a
+ * body, either unreached or reached only through a call that never returns or
+ * a `b $+4`. A plain word there can be a case of a switch not recovered. */
 static bool seed_pointers(Image* image, const u8* covered) {
     bool changed = false;
     for (size_t i = 0; i < image->pointer_count; ++i) {
         const DrDiscoveryPointer* p = &image->pointers[i];
         const u32 index = text_index(image, p->target);
-        if (index == UINT32_MAX || covered[index] || in_table(image, p->site) ||
+        if (index == UINT32_MAX || (image->origin[index] & ORIGIN_SEED) || in_table(image, p->site) ||
             branch_table_containing(image, p->target))
             continue;
-        if (entry_shape(image, p->target) && add_boundary(image, p->target, ORIGIN_POINTER))
+        const bool reached = covered[index] == COVERED_REACHED;
+        if ((reached || covered[index] == COVERED_INSIDE) &&
+            !(image->relocated && find_range(image->data, image->data_count, p->site)))
+            continue;
+        if (((!reached && entry_shape(image, p->target)) || (image->relocated && pointed_start(image, p->target))) &&
+            add_boundary(image, p->target, ORIGIN_POINTER))
             changed = true;
     }
     for (size_t d = 0; !image->relocated && d < image->data_count; ++d) {
@@ -684,7 +731,8 @@ static bool seed_pointers(Image* image, const u8* covered) {
         for (u32 off = 0; off + 4u <= r->size; off += 4u) {
             const u32 value = be32(r->bytes + off);
             const u32 index = text_index(image, value);
-            if (index == UINT32_MAX || covered[index] || in_table(image, r->address + off))
+            if (index == UINT32_MAX || (covered[index] && covered[index] != COVERED_TAIL) ||
+                in_table(image, r->address + off))
                 continue;
             if (entry_shape(image, value) && add_boundary(image, value, ORIGIN_POINTER))
                 changed = true;
@@ -776,8 +824,9 @@ bool dr_discover_image_functions(const DrDiscoveryInput* input, DrNativeSymbols*
     image.origin = calloc(image.text_words, 1);
     image.stamp = calloc(image.text_words, sizeof(*image.stamp));
     image.extent = calloc(image.text_words, sizeof(*image.extent));
+    image.tail = calloc(image.text_words, 1);
     u8* covered = calloc(image.text_words, 1);
-    bool ok = image.origin && image.stamp && image.extent && covered &&
+    bool ok = image.origin && image.stamp && image.extent && image.tail && covered &&
               (!input->branch_tables || find_branch_tables(&image));
     size_t capacity = 0;
     if (!ok)
@@ -867,6 +916,7 @@ done:
     free(image.origin);
     free(image.stamp);
     free(image.extent);
+    free(image.tail);
     free(image.tables);
     free(image.branch_tables);
     free(image.work.items);

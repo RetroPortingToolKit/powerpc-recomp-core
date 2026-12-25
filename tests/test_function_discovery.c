@@ -131,8 +131,102 @@ static int test_discovery(void) {
     return 1;
 }
 
+/* Small functions that only code addresses in data or in address operands name,
+ * behind code that seems to run into them or to end with them. */
+#define PLACE(word) (0x02000020u + (word) * 4u)
+#define SITES 0x10000000u
+#define CALL(from, to) (0x48000001u | (((u32)(to) - (u32)(from)) * 4u & 0x03FFFFFCu))
+#define JUMP(from, to) (CALL(from, to) & ~1u)
+
+enum {
+    MAIN = 0, RESET = 7, GETTER = 8, NEXT = 10, EMPTY = 11, SPIN = 12, FATAL = 14, METHOD = 16, ADJUST = 19,
+    ADJUSTED = 21, PADDING = 23, ALIGNED = 25, OUTER = 27, INNER = 28, OUTER_END = 30, NAMED_WORDS = 32,
+};
+static const u32 named_words[NAMED_WORDS] = {
+    CALL(0, RESET), CALL(1, NEXT), CALL(2, SPIN), CALL(3, FATAL), CALL(4, ADJUST), CALL(5, OUTER), 0x4E800020u,
+    JUMP(RESET, MAIN),                          /* a tail call */
+    0x80630008u, 0x4E800020u,                   /* getter: lwz r3,8(r3) */
+    JUMP(NEXT, MAIN),
+    0x4E800020u,                                /* empty */
+    JUMP(SPIN, SPIN), 0x4E800020u,              /* never returns; nothing names its blr */
+    0x38600001u, CALL(FATAL + 1, MAIN),         /* the call never returns */
+    0x9421FFF0u, 0x38210010u, 0x4E800020u,      /* method */
+    0x3863FFF8u, 0x48000004u,                   /* adjusts r3 for the next function */
+    0x80630004u, 0x4E800020u,
+    0x60000000u, 0x60000000u,
+    0x38600003u, 0x4E800020u,                   /* aligned */
+    JUMP(OUTER, OUTER_END),
+    0x38600004u, 0x4E800020u,                   /* inner */
+    0x38600005u, 0x4E800020u,
+};
+/* The return of main's first call, and the middle of method, start nothing. */
+static const u32 named[] = {GETTER, EMPTY, METHOD, ADJUSTED, ALIGNED, INNER, MAIN + 1, METHOD + 1};
+enum { NAMED = sizeof(named) / sizeof(named[0]) };
+
+typedef struct { u32 word, size; } Extent;
+
+static int expect_extents(const DrNativeSymbols* s, const Extent* extents, size_t expected) {
+    size_t count = 0;
+    for (size_t i = 0; i < s->count; ++i)
+        count += s->entries[i].kind == DR_NATIVE_FUNCTION;
+    CHECK(count == expected, "found %zu functions, expected %zu", count, expected);
+    for (size_t i = 0; i < expected; ++i) {
+        const DrNativeSymbol* f = function_at(s, PLACE(extents[i].word));
+        CHECK(f, "no function at word %u", extents[i].word);
+        CHECK(f->size == extents[i].size, "function at word %u has size %X, expected %X", extents[i].word, f->size,
+              extents[i].size);
+    }
+    return 1;
+}
+
+static int test_named_functions(void) {
+    u8 code[NAMED_WORDS * 4], words[NAMED * 4];
+    DrDiscoveryPointer pointers[NAMED];
+    for (u32 i = 0; i < NAMED_WORDS; ++i)
+        write_be32(code + i * 4u, named_words[i]);
+    for (u32 i = 0; i < NAMED; ++i) {
+        write_be32(words + i * 4u, PLACE(named[i]));
+        /* The empty function is named by the operands of an instruction. */
+        pointers[i] = (DrDiscoveryPointer){named[i] == EMPTY ? PLACE(FATAL) : SITES + i * 4u, PLACE(named[i])};
+    }
+    const u32 entry = PLACE(MAIN);
+    const DrDiscoveryRange text = {PLACE(0), sizeof(code), code}, data = {SITES, sizeof(words), words};
+    DrDiscoveryInput input = {.text = &text, .text_count = 1, .data = &data, .data_count = 1,
+        .entries = &entry, .entry_count = 1, .pointers = pointers, .pointer_count = NAMED,
+        .relocated = true, .branch_tables = true};
+    DrNativeSymbols symbols;
+    DrDiscoveryStats stats;
+
+    static const Extent relocated[] = {
+        {MAIN, 28}, {RESET, 4}, {GETTER, 8}, {NEXT, 4}, {EMPTY, 4}, {SPIN, 8}, {FATAL, 8}, {METHOD, 12}, {ADJUST, 8},
+        {ADJUSTED, 8}, {PADDING, 8}, {ALIGNED, 8}, {OUTER, 4}, {INNER, 8}, {OUTER_END, 8},
+    };
+    CHECK(dr_discover_image_functions(&input, &symbols, &stats), "discovery with relocations failed");
+    int result = expect_extents(&symbols, relocated, sizeof(relocated) / sizeof(relocated[0]));
+    dr_native_symbols_free(&symbols);
+    CHECK(result, "with relocations");
+    CHECK(stats.covered_bytes == stats.text_bytes, "covered %u of %u bytes", stats.covered_bytes, stats.text_bytes);
+    CHECK(stats.pointer_seeds == 6, "%zu pointer seeds", stats.pointer_seeds);
+
+    /* Plain words, as in a DOL, name only what no control flow reaches and no
+     * reached code follows: inside a body they may be cases of a switch. */
+    static const Extent plain[] = {
+        {MAIN, 28}, {RESET, 4}, {GETTER, 8}, {NEXT, 4}, {EMPTY, 4}, {SPIN, 8}, {FATAL, 20}, {ADJUST, 16},
+        {PADDING, 16}, {OUTER, 20},
+    };
+    input.pointers = NULL;
+    input.pointer_count = 0;
+    input.relocated = input.branch_tables = false;
+    CHECK(dr_discover_image_functions(&input, &symbols, &stats), "discovery without relocations failed");
+    result = expect_extents(&symbols, plain, sizeof(plain) / sizeof(plain[0]));
+    dr_native_symbols_free(&symbols);
+    CHECK(result, "without relocations");
+    CHECK(stats.pointer_seeds == 2, "%zu pointer seeds", stats.pointer_seeds);
+    return 1;
+}
+
 int main(void) {
-    if (!test_discovery())
+    if (!test_discovery() || !test_named_functions())
         return 1;
     printf("function discovery: PASS\n");
     return 0;
