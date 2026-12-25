@@ -109,10 +109,18 @@ static int compare_address(const void* a, const void* b) {
     return x < y ? -1 : x > y;
 }
 
+static bool is_jump_table(const DrNativeSymbol* s) {
+    return s->kind == DR_NATIVE_JUMP_TABLE || s->kind == DR_NATIVE_RELATIVE_JUMP_TABLE;
+}
+
+static u32 jump_table_target(const DrNativeSymbol* s, const u8* words, u32 offset) {
+    return read_be32(words + offset) + (s->kind == DR_NATIVE_RELATIVE_JUMP_TABLE ? s->address : 0u);
+}
+
 static bool collect_targets(Rpx* rpx) {
     size_t capacity = 1;
     for (size_t i = 0; i < rpx->symbols.count; ++i)
-        if (rpx->symbols.entries[i].kind == DR_NATIVE_JUMP_TABLE || rpx->symbols.entries[i].kind == DR_NATIVE_BRANCH_TABLE)
+        if (is_jump_table(&rpx->symbols.entries[i]) || rpx->symbols.entries[i].kind == DR_NATIVE_BRANCH_TABLE)
             capacity += rpx->symbols.entries[i].size / 4u;
     rpx->targets = malloc(capacity * sizeof(*rpx->targets));
     if (!rpx->targets)
@@ -121,13 +129,13 @@ static bool collect_targets(Rpx* rpx) {
     for (size_t i = 0; i < rpx->symbols.count; ++i) {
         const DrNativeSymbol* s = &rpx->symbols.entries[i];
         const bool branches = s->kind == DR_NATIVE_BRANCH_TABLE;
-        if (s->kind != DR_NATIVE_JUMP_TABLE && !branches)
+        if (!is_jump_table(s) && !branches)
             continue;
         const u8* words = image_bytes(&rpx->module, s->address, s->size);
         if (!words)
             return false;
         for (u32 offset = 0; offset < s->size; offset += 4u)
-            rpx->targets[count++] = branches ? s->address + offset : read_be32(words + offset);
+            rpx->targets[count++] = branches ? s->address + offset : jump_table_target(s, words, offset);
     }
     qsort(rpx->targets, count, sizeof(*rpx->targets), compare_address);
     for (size_t i = 0; i < count; ++i)
@@ -387,9 +395,9 @@ int dr_native_function_rpx_main(int argc, char** argv) {
     if (ok)
         printf("%s: %zu functions and %zu register helpers in %u sources, "
                "%zu jump tables, %zu branch tables, %zu switch targets, "
-               "%u imports, %zu operands; %u of %u text bytes covered, %zu code addresses without an entry\n",
+               "%u imports, %zu operands; %u of %u text bytes covered\n",
                rpx.name, functions - stats.helpers, stats.helpers, shards, stats.jump_tables, stats.branch_tables, rpx.target_count,
-               rpx.plan.import_count, rpx.operand_count, stats.covered_bytes, stats.text_bytes, stats.stray_pointers);
+               rpx.plan.import_count, rpx.operand_count, stats.covered_bytes, stats.text_bytes);
     dr_ppc_set_unit_cycles(false);
     free(rpx.targets);
     free(rpx.fields);

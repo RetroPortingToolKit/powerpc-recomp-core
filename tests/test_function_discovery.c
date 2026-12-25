@@ -207,7 +207,6 @@ static int test_named_functions(void) {
     CHECK(result, "with relocations");
     CHECK(stats.covered_bytes == stats.text_bytes, "covered %u of %u bytes", stats.covered_bytes, stats.text_bytes);
     CHECK(stats.pointer_seeds == 6, "%zu pointer seeds", stats.pointer_seeds);
-    CHECK(stats.stray_pointers == 1, "%zu stray pointers", stats.stray_pointers); /* the middle of method */
 
     /* Plain words, as in a DOL, name only what no control flow reaches and no
      * reached code follows: inside a body they may be cases of a switch. */
@@ -226,8 +225,229 @@ static int test_named_functions(void) {
     return 1;
 }
 
+/* One small program per rule about addresses that name the inside of a body.
+ * Word 0 calls word 3 or 4, and word 2 is no code. */
+#define HIGH(address) ((((address) + 0x8000u) >> 16) & 0xffffu)
+#define LOW(address) ((address) & 0xffffu)
+#define IF_GREATER(from, to) (0x41810000u | (((u32)(to) - (u32)(from)) * 4u & 0xfffcu))
+#define IF_EQUAL(from, to) (0x41820000u | (((u32)(to) - (u32)(from)) * 4u & 0xfffcu))
+
+enum { PROGRAM_WORDS = 24, PROGRAM_DATA = 6, PROGRAM_POINTERS = 8 };
+#define NOTHING 0xffffffffu
+typedef struct {
+    const char* name;
+    u32 code[PROGRAM_WORDS], words;
+    u32 data[PROGRAM_DATA];
+    DrDiscoveryPointer pointers[PROGRAM_POINTERS];
+    size_t pointer_count;
+    Extent extents[6];
+    size_t extent_count;
+    u32 table, table_size; /* the word of data where the only table begins */
+    DrNativeSymbolKind table_kind;
+    u32 open, runs_on;     /* the word of the only one, or NOTHING */
+} Program;
+
+/* A data word that the loader sets to a code address. */
+static void name_word(Program* p, u32 word, u32 target) {
+    p->data[word] = PLACE(target);
+    p->pointers[p->pointer_count++] = (DrDiscoveryPointer){SITES + word * 4u, PLACE(target)};
+}
+
+static int check_symbols(const Program* p, const DrNativeSymbols* s, const DrDiscoveryNotes* notes) {
+    if (!expect_extents(s, p->extents, p->extent_count))
+        return 0;
+    size_t tables = 0;
+    for (size_t i = 0; i < s->count; ++i)
+        tables += s->entries[i].kind != DR_NATIVE_FUNCTION;
+    const DrNativeSymbol* table = dr_native_symbol_at(s, SITES + p->table * 4u);
+    CHECK(tables == (p->table_size != 0), "%zu tables", tables);
+    CHECK(!p->table_size || (table && table->kind == p->table_kind && table->size == p->table_size), "table not recovered");
+    CHECK(notes->open_switch_count == (p->open != NOTHING) &&
+          (p->open == NOTHING || notes->open_switches[0] == PLACE(p->open)), "%zu open switches", notes->open_switch_count);
+    CHECK(notes->runs_on_count == (p->runs_on != NOTHING) &&
+          (p->runs_on == NOTHING || notes->runs_on[0] == PLACE(p->runs_on)), "%zu run on", notes->runs_on_count);
+    return 1;
+}
+
+/* The same symbols whatever the order of the relocations, and with each of
+ * them there twice. */
+static int check_program(const Program* p) {
+    u8 code[PROGRAM_WORDS * 4], words[PROGRAM_DATA * 4];
+    for (u32 i = 0; i < p->words; ++i)
+        write_be32(code + i * 4u, p->code[i]);
+    for (u32 i = 0; i < PROGRAM_DATA; ++i)
+        write_be32(words + i * 4u, p->data[i]);
+    const u32 entry = PLACE(0);
+    const DrDiscoveryRange text = {PLACE(0), p->words * 4u, code}, data = {SITES, sizeof(words), words};
+    const size_t count = p->pointer_count;
+    for (size_t variant = 0; variant < 4u * count; ++variant) {
+        DrDiscoveryPointer pointers[PROGRAM_POINTERS * 2];
+        const bool backwards = variant & 1u, twice = variant & 2u;
+        for (size_t i = 0; i < count; ++i) {
+            const size_t from = (i + variant / 4u) % count;
+            pointers[i] = p->pointers[backwards ? count - 1u - from : from];
+            pointers[count + i] = p->pointers[from];
+        }
+        DrDiscoveryNotes notes = {0};
+        const DrDiscoveryInput input = {.text = &text, .text_count = 1, .data = &data, .data_count = 1,
+            .entries = &entry, .entry_count = 1, .pointers = pointers, .pointer_count = twice ? count * 2u : count,
+            .relocated = true, .branch_tables = true, .notes = &notes};
+        DrNativeSymbols symbols;
+        DrDiscoveryStats stats;
+        CHECK(dr_discover_image_functions(&input, &symbols, &stats), "%s: discovery failed", p->name);
+        int result = check_symbols(p, &symbols, &notes);
+        if (result && stats.covered_bytes != stats.text_bytes - 4u) {
+            fprintf(stderr, "covered %u of %u bytes\n", stats.covered_bytes, stats.text_bytes);
+            result = 0;
+        }
+        dr_native_symbols_free(&symbols);
+        dr_discovery_notes_free(&notes);
+        CHECK(result, "%s, relocation order %zu", p->name, variant);
+    }
+    return 1;
+}
+
+/* The ways a compiler selects a case: lwzx; add and lwz; a table of distances
+ * from itself, whose address the last form keeps in the stack frame. */
+enum { INDEXED, SUMMED, RELATIVE, FRAMED, FORMS };
+static const u32 form_words[FORMS] = {8, 9, 9, 11};
+
+static u32 put_switch(u32* code, u32 at, int form, u32 table, u32 otherwise) {
+    const u32 first = at;
+    code[at++] = 0x28030002u; /* cmplwi r3,2 */
+    code[at] = IF_GREATER(at, otherwise);
+    ++at;
+    code[at++] = 0x3C800000u | HIGH(table); /* lis r4 */
+    code[at++] = 0x5460103Au;               /* slwi r0,r3,2 */
+    code[at++] = 0x38840000u | LOW(table);  /* addi r4,r4 */
+    switch (form) {
+    case INDEXED:
+        code[at++] = 0x7C04002Eu; /* lwzx r0,r4,r0 */
+        break;
+    case SUMMED:
+        code[at++] = 0x7C840214u; /* add r4,r4,r0 */
+        code[at++] = 0x80040000u; /* lwz r0,0(r4) */
+        break;
+    case RELATIVE:
+        code[at++] = 0x7C04002Eu;
+        code[at++] = 0x7C002214u; /* add r0,r0,r4 */
+        break;
+    default:
+        code[at++] = 0x90810008u; /* stw r4,8(r1) */
+        code[at++] = 0x80A10008u; /* lwz r5,8(r1) */
+        code[at++] = 0x7C05002Eu; /* lwzx r0,r5,r0 */
+        code[at++] = 0x7C002A14u; /* add r0,r0,r5 */
+        break;
+    }
+    code[at++] = 0x7C0903A6u; /* mtctr r0 */
+    code[at++] = 0x4E800420u;
+    return at - first;
+}
+
+/* A leaf with a switch. Hidden, only a data word names it, and it lies behind
+ * a branch over it: neither it nor its cases are reached at first. */
+static int test_switch(int form, bool hidden) {
+    static const char* const names[FORMS] = {"lwzx switch", "add and lwz switch", "relative switch", "switch in the frame"};
+    enum { LEAF = 4, TABLE = 2 };
+    const u32 cases = LEAF + form_words[form], end = cases + 6u, table = SITES + TABLE * 4u;
+    const bool relative = form >= RELATIVE;
+    const u32 targets[3] = {cases, cases + 2u, cases + 3u};
+    Program p = {.name = names[form], .words = end + 2u, .table = TABLE, .table_size = 12, .open = NOTHING, .runs_on = NOTHING,
+                 .table_kind = relative ? DR_NATIVE_RELATIVE_JUMP_TABLE : DR_NATIVE_JUMP_TABLE};
+    p.code[0] = CALL(0, hidden ? 3 : LEAF);
+    p.code[1] = 0x4E800020u;
+    p.code[3] = hidden ? JUMP(3, end) : 0x4E800020u;
+    CHECK(put_switch(p.code, LEAF, form, table, cases + 4u) == form_words[form], "switch size");
+    p.code[cases] = 0x38600000u;
+    p.code[cases + 1u] = JUMP(cases + 1u, cases + 4u);
+    p.code[cases + 2u] = 0x38600001u;
+    p.code[cases + 3u] = 0x38600002u;
+    p.code[cases + 4u] = 0x38630001u;
+    p.code[cases + 5u] = 0x4E800020u;
+    p.code[end] = 0x38600005u;
+    p.code[end + 1u] = 0x4E800020u;
+    name_word(&p, 0, LEAF);
+    for (u32 i = 0; i < 3; ++i) {
+        if (relative)
+            p.data[TABLE + i] = PLACE(targets[i]) - table;
+        else
+            name_word(&p, TABLE + i, targets[i]);
+    }
+    const Extent extents[] = {{0, 8}, {3, 4}, {LEAF, (end - LEAF) * 4u}, {end, 8}};
+    memcpy(p.extents, extents, sizeof(extents));
+    p.extent_count = 4;
+    return check_program(&p);
+}
+
+/* The table address comes from the caller, so only the relocations show the
+ * table: three addresses in a row that name the function with the switch. With
+ * one of them elsewhere it is no table of that switch. Nothing is split then,
+ * and the switch is noted. */
+static int test_unnamed_table(bool complete) {
+    static const u32 code[] = {
+        CALL(0, 3), 0x4E800020u, 0,
+        0x7C7E1B78u,                                                 /* mr r30,r3 */
+        0x28030002u, IF_GREATER(5, 15), 0x5460103Au, 0x7C1E002Eu,    /* lwzx r0,r30,r0 */
+        0x7C0903A6u, 0x4E800420u,
+        0x38600001u, JUMP(11, 15), 0x38600002u, JUMP(13, 15), 0x38600003u,
+        0x38630001u, 0x4E800020u,
+    };
+    Program p = {.name = complete ? "unnamed table" : "incomplete table", .words = sizeof(code) / 4, .table = 1,
+                 .table_size = complete ? 12 : 0, .table_kind = DR_NATIVE_JUMP_TABLE, .open = complete ? NOTHING : 9,
+                 .runs_on = NOTHING, .extents = {{0, 8}, {3, 56}}, .extent_count = 2};
+    memcpy(p.code, code, sizeof(code));
+    name_word(&p, 1, 10);
+    name_word(&p, 2, 12);
+    name_word(&p, 3, complete ? 14 : 0);
+    return check_program(&p);
+}
+
+/* INNER lies behind a jump over it and only the operands of lis and addi, or
+ * of lis and ori, name it. In a load the same operands are a place in memory. */
+static int test_formed_address(u32 low, bool formed) {
+    Program p = {.name = formed ? "formed address" : "loaded address", .words = 10, .open = NOTHING, .runs_on = NOTHING,
+                 .code = {CALL(0, 3), 0x4E800020u, 0, 0x3C600000u | HIGH(PLACE(6)), low | LOW(PLACE(6)), JUMP(5, 8),
+                          0x38600004u, 0x4E800020u, 0x38600005u, 0x4E800020u},
+                 .pointers = {{PLACE(3) + 2u, PLACE(6)}, {PLACE(4) + 2u, PLACE(6)}}, .pointer_count = 2};
+    static const Extent split[] = {{0, 8}, {3, 12}, {6, 8}, {8, 8}}, whole[] = {{0, 8}, {3, 28}};
+    memcpy(p.extents, formed ? split : whole, formed ? sizeof(split) : sizeof(whole));
+    p.extent_count = formed ? 4 : 2;
+    return check_program(&p);
+}
+
+/* A named function between the parts of another: control crosses from its
+ * second word into the last part, and from the middle part into that word. */
+static int test_crossing_branches(void) {
+    Program p = {.name = "crossing branches", .words = 13, .open = NOTHING, .runs_on = NOTHING,
+                 .code = {CALL(0, 3), 0x4E800020u, 0, 0x2C030000u, IF_EQUAL(4, 8), JUMP(5, 10),
+                          0x38600001u, JUMP(7, 11), 0x38600002u, JUMP(9, 7), 0x38600003u, 0x38630001u, 0x4E800020u},
+                 .extents = {{0, 8}, {3, 12}, {6, 8}, {8, 8}, {10, 12}}, .extent_count = 5};
+    name_word(&p, 0, 6);
+    return check_program(&p);
+}
+
+/* An adjustment that runs into the method it is for. */
+static int test_running_on(void) {
+    Program p = {.name = "running on", .words = 7, .open = NOTHING, .runs_on = 3,
+                 .code = {CALL(0, 3), 0x4E800020u, 0, 0x3863FFF8u, 0x9421FFF0u, 0x38210010u, 0x4E800020u},
+                 .extents = {{0, 8}, {3, 4}, {4, 12}}, .extent_count = 3};
+    name_word(&p, 0, 4);
+    return check_program(&p);
+}
+
+static int test_programs(void) {
+    for (int form = 0; form < FORMS; ++form)
+        if (!test_switch(form, false) || !test_switch(form, true))
+            return 0;
+    return test_unnamed_table(true) && test_unnamed_table(false) &&
+           test_formed_address(0x38630000u, true) &&  /* addi r3,r3 */
+           test_formed_address(0x60630000u, true) &&  /* ori r3,r3 */
+           test_formed_address(0x80630000u, false) && /* lwz r3,(r3) */
+           test_crossing_branches() && test_running_on();
+}
+
 int main(void) {
-    if (!test_discovery() || !test_named_functions())
+    if (!test_discovery() || !test_named_functions() || !test_programs())
         return 1;
     printf("function discovery: PASS\n");
     return 0;

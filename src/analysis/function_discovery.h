@@ -22,7 +22,6 @@ typedef struct {
     size_t pointer_seeds;
     size_t tail_seeds;
     size_t gap_seeds;
-    size_t stray_pointers; /* relocated code addresses that are no place the host can enter */
     u32 covered_bytes;
     u32 text_bytes;
 } DrDiscoveryStats;
@@ -33,18 +32,28 @@ typedef struct {
     const u8* bytes;
 } DrDiscoveryRange;
 
-/* A word that the loader relocates to a code address. */
+/* A word, or the half of one, that the loader relocates to a code address. */
 typedef struct {
     u32 site;
     u32 target;
 } DrDiscoveryPointer;
+
+/* What discovery saw and could not turn into functions, for a front end that
+ * reports it. Both by address of a branch or last instruction. */
+typedef struct {
+    u32* open_switches; /* a bctr that selects a case and whose table was not found */
+    size_t open_switch_count;
+    u32* runs_on; /* the reached end of a function, when it runs into the next one */
+    size_t runs_on_count;
+} DrDiscoveryNotes;
+void dr_discovery_notes_free(DrDiscoveryNotes* notes);
 
 /* Any linked image. A container with complete relocations supplies pointers:
  * data words are then no evidence by themselves, since a small link address
  * looks like ordinary data. branch_tables admits the Green Hills switch, whose
  * bctr enters a run of branches placed directly behind it. `loaded` lists, by
  * address, branches whose target the loader sets: their linked word says
- * nothing about the module. */
+ * nothing about the module. `notes` may be NULL; it is set on success. */
 typedef struct {
     const DrDiscoveryRange* text;
     size_t text_count;
@@ -58,7 +67,12 @@ typedef struct {
     size_t loaded_count;
     bool relocated;
     bool branch_tables;
+    DrDiscoveryNotes* notes;
 } DrDiscoveryInput;
+
+/* Whether a relocated low half in this instruction completes an address in a
+ * register, rather than the place of a load or store. */
+bool dr_discovery_forms_address(u32 raw);
 
 bool dr_discover_image_functions(const DrDiscoveryInput* input, DrNativeSymbols* result, DrDiscoveryStats* stats);
 bool dr_discover_functions(const DOLFile* dol, DrNativeSymbols* result, DrDiscoveryStats* stats);

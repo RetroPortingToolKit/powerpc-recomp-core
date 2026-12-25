@@ -15,7 +15,8 @@
  * boundary reaches starts a function of its own, so every instruction in
  * the text sections is emitted natively. Words inside an extent that control
  * flow does not reach belong to it only as long as no code address names
- * them. The passes repeat until the boundary set stops changing. */
+ * them. An address that may be a case of a switch without a recovered table
+ * starts nothing. The passes repeat until the boundary set stops changing. */
 
 #define MAX_PASSES 64
 #define TABLE_SEARCH_WORDS 32
@@ -26,6 +27,7 @@ typedef DrDiscoveryRange Range;
 typedef struct {
     u32 address;
     u32 count;
+    bool relative; /* distances from the table, not addresses */
 } Table;
 
 typedef struct {
@@ -44,7 +46,7 @@ typedef struct {
     size_t text_count;
     const Range* data;
     size_t data_count;
-    const DrDiscoveryPointer* pointers;
+    DrDiscoveryPointer* pointers; /* by site */
     size_t pointer_count;
     const u32* loaded;
     size_t loaded_count;
@@ -64,6 +66,10 @@ typedef struct {
     Helper helpers[4 * 4];
     size_t helper_count;
     U32List work;
+    U32List unnamed; /* of the function being walked: a bctr whose table address
+                      * is unknown, then the number of cases or 0 */
+    U32List open;    /* start and end of code with a switch that has no table */
+    U32List open_switches; /* and the bctr of each in reached code */
 } Image;
 
 enum {
@@ -146,6 +152,24 @@ static bool set_by_loader(const Image* image, u32 address) {
     return first < image->loaded_count && image->loaded[first] == address;
 }
 
+#define NOWHERE UINT32_MAX /* no address of a word */
+
+/* The code address that the loader stores in a data word, or NOWHERE. */
+static u32 named_word(const Image* image, u32 site) {
+    if ((site & 3u) || !find_range(image->data, image->data_count, site))
+        return NOWHERE;
+    size_t first = 0, end = image->pointer_count;
+    while (first < end) {
+        const size_t middle = first + (end - first) / 2u;
+        if (image->pointers[middle].site < site)
+            first = middle + 1u;
+        else
+            end = middle;
+    }
+    return first < image->pointer_count && image->pointers[first].site == site &&
+           text_index(image, image->pointers[first].target) != UINT32_MAX ? image->pointers[first].target : NOWHERE;
+}
+
 /* rA is the destination of the immediate logic and rotate forms, and of the
  * register forms of logic, shift, extend and count. */
 static bool writes_ra(u32 raw) {
@@ -158,6 +182,39 @@ static bool writes_ra(u32 raw) {
         return true;
     default:
         return false;
+    }
+}
+
+static bool writes_register(u32 raw, u8 reg) {
+    const u32 primary = raw >> 26, d = raw >> 21 & 31u, a = raw >> 16 & 31u;
+    if (writes_ra(raw))
+        return a == reg;
+    switch (primary) {
+    case 7: case 8: case 12: case 13: case 14: case 15: case 32: case 34: case 40: case 42:
+        return d == reg;
+    case 33: case 35: case 41: case 43: /* loads with update */
+        return d == reg || a == reg;
+    case 37: case 39: case 45: case 49: case 51: case 53: case 55: case 57: case 61: /* and the others */
+        return a == reg;
+    case 46: /* lmw */
+        return reg >= d;
+    case 31:
+        break;
+    default:
+        return false;
+    }
+    switch (raw >> 1 & 0x3ffu) {
+    case 0: case 4: case 32: case 54: case 86: case 144: case 146: case 150: case 151: case 210: case 215:
+    case 242: case 246: case 278: case 306: case 370: case 407: case 467: case 470: case 535: case 598:
+    case 599: case 661: case 662: case 663: case 725: case 727: case 854: case 918: case 982: case 983:
+    case 1014: /* compares, stores, floating-point loads, cache and system */
+        return false;
+    case 183: case 247: case 439: case 567: case 631: case 695: case 759:
+        return a == reg;
+    case 55: case 119: case 311: case 375:
+        return d == reg || a == reg;
+    default:
+        return d == reg;
     }
 }
 
@@ -288,7 +345,7 @@ static bool in_table(const Image* image, u32 address) {
     return false;
 }
 
-static bool add_table(Image* image, u32 address, u32 count) {
+static bool add_table(Image* image, u32 address, u32 count, bool relative) {
     for (size_t i = 0; i < image->table_count; ++i) {
         if (image->tables[i].address == address) {
             if (count <= image->tables[i].count)
@@ -305,7 +362,7 @@ static bool add_table(Image* image, u32 address, u32 count) {
         image->tables = tables;
         image->table_capacity = next;
     }
-    image->tables[image->table_count++] = (Table){address, count};
+    image->tables[image->table_count++] = (Table){address, count, relative};
     return true;
 }
 
@@ -442,7 +499,7 @@ static bool recover_table(Image* image, u32 first, u32 limit, u32 bctr, bool pro
     }
     if ((count && valid != count) || valid < 2u)
         return false;
-    if (!add_table(image, table, valid))
+    if (!add_table(image, table, valid, false))
         return false;
     if (probe)
         return true;
@@ -453,6 +510,200 @@ static bool recover_table(Image* image, u32 first, u32 limit, u32 bctr, bool pro
             return false;
     }
     return true;
+}
+
+/* The instruction at an address; NOWHERE and words that are no code give one
+ * without an operation. */
+static PPCInst instruction_at(const Image* image, u32 address) {
+    u32 raw = 0;
+    read_word(image, address, &raw);
+    return ppc_decode(raw, address);
+}
+
+/* The last instruction before `at` that sets the register, or NOWHERE. */
+static u32 last_writer(const Image* image, u32 first, u32 at, u8 reg) {
+    for (u32 a = at; a > first && at - a < TABLE_SEARCH_WORDS * 4u;) {
+        a -= 4u;
+        u32 raw;
+        if (!read_word(image, a, &raw))
+            break;
+        const u32 primary = raw >> 26;
+        if ((raw & 1u) && (primary == 16u || primary == 18u || primary == 19u) && (!reg || (reg >= 3u && reg <= 12u)))
+            break; /* a call */
+        if (writes_register(raw, reg))
+            return a;
+    }
+    return NOWHERE;
+}
+
+/* A constant that the function keeps in a word of its stack frame, stored by
+ * one instruction only. */
+static bool constant_in_frame(const Image* image, u32 first, u32 limit, u32 at, u8 reg, u32* value) {
+    const PPCInst load = instruction_at(image, last_writer(image, first, at, reg));
+    if (load.op != PPC_OP_LWZ || load.rA != 1u)
+        return false;
+    u32 store = NOWHERE;
+    for (u32 a = first; a < limit; a += 4u) {
+        u32 raw;
+        if (!read_word(image, a, &raw))
+            return false;
+        if ((raw >> 26) != 36u || (raw & 0x1fffffu) != (load.raw & 0x1fffffu))
+            continue;
+        if (store != NOWHERE)
+            return false;
+        store = a;
+    }
+    return store != NOWHERE && constant_before(image, first, store, instruction_at(image, store).rS, value, 0);
+}
+
+typedef struct {
+    u32 at;       /* where both registers hold their value */
+    u8 a, b;
+    u32 distance; /* from their sum to the word */
+} SumLoad;
+
+static bool loads_from_sum(const Image* image, u32 first, u32 at, SumLoad* load) {
+    const PPCInst in = instruction_at(image, at);
+    if (in.op == PPC_OP_LWZX && in.rA) {
+        *load = (SumLoad){at, in.rA, in.rB, 0};
+        return true;
+    }
+    if (in.op != PPC_OP_LWZ || !in.rA)
+        return false;
+    const u32 where = last_writer(image, first, at, in.rA);
+    const PPCInst add = instruction_at(image, where);
+    *load = (SumLoad){where, add.rA, add.rB, (u32)(s32)in.simm};
+    return add.op == PPC_OP_ADD;
+}
+
+typedef struct {
+    u32 table, count;     /* count is 0 without a bound */
+    bool named, relative; /* whether the table address is known */
+} Switch;
+
+/* Whether a bctr goes where a word says that an index scaled to words selects:
+ * by lwzx, or by lwz from the sum of table and index. With `relative` the word
+ * is a distance to which the code adds the table address, as GCC does. A call
+ * of a pointer to a member or of a virtual function scales nothing. */
+static bool find_switch(const Image* image, u32 first, u32 limit, u32 bctr, Switch* found) {
+    PPCInst in = {0};
+    u32 a = bctr;
+    do {
+        if (a <= first || bctr - a >= 8u * 4u)
+            return false;
+        a -= 4u;
+        in = instruction_at(image, a);
+        if (in.lk)
+            return false;
+    } while (in.op != PPC_OP_MTSPR || in.spr != 9u);
+    *found = (Switch){0};
+    const u32 at = last_writer(image, first, a, in.rS);
+    in = instruction_at(image, at);
+    SumLoad load = {0};
+    u8 origin = 0;
+    if (in.op == PPC_OP_ADD) {
+        const u8 sides[2] = {in.rA, in.rB};
+        for (unsigned i = 0; i < 2u && !found->relative; ++i) {
+            found->relative = loads_from_sum(image, first, last_writer(image, first, at, sides[i]), &load);
+            origin = sides[1u - i];
+        }
+        if (!found->relative)
+            return false;
+    } else if (!loads_from_sum(image, first, at, &load)) {
+        return false;
+    }
+    for (unsigned i = 0; i < 2u; ++i) {
+        const u8 index = i ? load.a : load.b, base = i ? load.b : load.a;
+        const u32 at_scale = last_writer(image, first, load.at, index);
+        const PPCInst scale = instruction_at(image, at_scale);
+        if (scale.op != PPC_OP_RLWINM || scale.sh != 2u || scale.me != 29u)
+            continue;
+        PPCInst compare;
+        u32 where, start = 0;
+        if (writer_before(image, first, at_scale, PPC_OP_CMPLI, scale.rS, &compare, &where))
+            found->count = (u32)compare.uimm + 1u;
+        found->named = constant_before(image, first, load.at, base, &found->table, 0) ||
+                       constant_in_frame(image, first, limit, load.at, base, &found->table);
+        found->table += load.distance;
+        if (found->relative && (origin != base || load.distance))
+            found->named = found->named && constant_before(image, first, at, origin, &start, 0) && start == found->table;
+        return true;
+    }
+    return false;
+}
+
+typedef enum {
+    SWITCH_NONE,
+    SWITCH_RECOVERED,
+    SWITCH_UNNAMED, /* its table address is not known */
+    SWITCH_OPEN,    /* its table is not what the code asks for */
+} SwitchState;
+
+/* The switches that recover_table leaves. Only relocations make them certain:
+ * every entry is a word that the loader sets to an address in [first, limit),
+ * or a distance to one. */
+static SwitchState recover_switch(Image* image, u32 first, u32 limit, u32 bctr, bool probe, u32* count) {
+    Switch found;
+    u32 word, valid = 0;
+    *count = 0;
+    if (!image->relocated || !find_switch(image, first, limit, bctr, &found))
+        return SWITCH_NONE;
+    *count = found.count;
+    if (!found.named)
+        return found.relative ? SWITCH_OPEN : SWITCH_UNNAMED;
+    if (!read_word(image, found.table, &word) || (probe && in_table(image, found.table)))
+        return SWITCH_NONE;
+    const u32 bound = found.count && found.count < MAX_TABLE_ENTRIES ? found.count : MAX_TABLE_ENTRIES;
+    for (; valid < bound; ++valid) {
+        const u32 at = found.table + valid * 4u;
+        if (!read_word(image, at, &word) || (!found.count && valid && in_table(image, at)))
+            break;
+        const u32 target = found.relative ? found.table + word : named_word(image, at);
+        if ((target & 3u) || target < first || target >= limit || (probe && target <= bctr))
+            break;
+    }
+    /* An array of functions looks the same when it has no bound. */
+    if (found.count ? valid != found.count : probe || valid < 2u)
+        return valid ? SWITCH_OPEN : SWITCH_NONE;
+    if (!add_table(image, found.table, valid, found.relative))
+        return SWITCH_OPEN;
+    for (u32 i = 0; i < valid && !probe; ++i) {
+        read_word(image, found.table + i * 4u, &word);
+        push(&image->work, found.relative ? found.table + word : named_word(image, found.table + i * 4u));
+    }
+    return SWITCH_RECOVERED;
+}
+
+static bool names_inside(const Image* image, u32 site, u32 start, u32 limit) {
+    const u32 target = named_word(image, site);
+    return target != NOWHERE && target > start && target < limit;
+}
+
+/* A run of relocated words that all name places in the body [start, end), up
+ * to limit, is the table of a switch in it whose code did not show the table's
+ * address. A lone word names a function. */
+static bool infer_tables(Image* image, u32 start, u32 limit, u32 end) {
+    bool found = false;
+    for (size_t i = 0; i < image->pointer_count; ++i) {
+        const u32 site = image->pointers[i].site;
+        if (names_inside(image, site - 4u, start, limit) && !in_table(image, site - 4u))
+            continue;
+        u32 count = 0;
+        bool reached = true;
+        for (; count < MAX_TABLE_ENTRIES && names_inside(image, site + count * 4u, start, limit) &&
+               !in_table(image, site + count * 4u); ++count)
+            reached = reached && named_word(image, site + count * 4u) < end;
+        for (size_t n = 0; n < image->unnamed.count && count >= 2u; n += 2u) {
+            const u32 cases = image->unnamed.items[n + 1u];
+            if (count < cases || (!reached && count != cases))
+                continue;
+            found |= add_table(image, site, count, false);
+            for (u32 entry = 0; entry < count; ++entry)
+                push(&image->work, named_word(image, site + entry * 4u));
+            break;
+        }
+    }
+    return found;
 }
 
 /* Green Hills switches: `cmplwi rI,N; bgt; slwi rJ,rI,2; addis/addi table;
@@ -530,7 +781,7 @@ static bool find_branch_tables(Image* image) {
                 image->branch_tables = tables;
                 image->branch_table_capacity = next;
             }
-            image->branch_tables[image->branch_table_count++] = (Table){r->address + off + 4u, count};
+            image->branch_tables[image->branch_table_count++] = (Table){r->address + off + 4u, count, false};
         }
     }
     return true;
@@ -550,11 +801,24 @@ static const Table* branch_table_containing(const Image* image, u32 address) {
  * Tail-branch targets outside it become boundary candidates. */
 static u32 walk(Image* image, u32 start, u32 limit, u32 mark, bool* changed, u8* unreached) {
     image->work.count = 0;
+    image->unnamed.count = 0;
     *unreached = 0;
     if (!push(&image->work, start))
         return 0;
     u32 end = start;
-    while (image->work.count) {
+    bool open = false;
+    while (image->work.count || image->unnamed.count) {
+        if (!image->work.count) {
+            if (!infer_tables(image, start, limit, end)) {
+                /* Without a bound it may as well call one of several functions. */
+                for (size_t i = 0; i < image->unnamed.count; i += 2u)
+                    if (image->unnamed.items[i + 1u])
+                        push(&image->open_switches, image->unnamed.items[i]);
+                open = true;
+            }
+            image->unnamed.count = 0;
+            continue;
+        }
         const u32 a = image->work.items[--image->work.count];
         if (a < start || a >= limit)
             continue;
@@ -599,8 +863,20 @@ static u32 walk(Image* image, u32 start, u32 limit, u32 mark, bool* changed, u8*
                 const Table* branches = branch_table_containing(image, a + 4u);
                 for (u32 i = 0; branches && i < branches->count; ++i)
                     push(&image->work, branches->address + i * 4u);
-                if (!branches)
-                    recover_table(image, start, limit, a, false);
+                u32 cases = 0;
+                switch (branches || recover_table(image, start, limit, a, false) ? SWITCH_RECOVERED :
+                        recover_switch(image, start, limit, a, false, &cases)) {
+                case SWITCH_UNNAMED:
+                    if (push(&image->unnamed, a) && !push(&image->unnamed, cases))
+                        --image->unnamed.count;
+                    break;
+                case SWITCH_OPEN:
+                    push(&image->open_switches, a);
+                    open = true;
+                    break;
+                default:
+                    break;
+                }
             }
             break;
         case PPC_OP_RFI:
@@ -610,6 +886,8 @@ static u32 walk(Image* image, u32 start, u32 limit, u32 mark, bool* changed, u8*
             break;
         }
     }
+    if (open && push(&image->open, start) && !push(&image->open, end))
+        --image->open.count;
     /* CodeWarrior ends a function whose last block branches back with an
      * unreachable `blr`. Keep it in the body when it is all that remains
      * before the next boundary. The same words can be a small function behind
@@ -686,7 +964,9 @@ static void seed_calls_and_prologues(Image* image) {
 /* A leaf reached only through a function pointer has no strong seed. Its
  * switch targets can look like function pointers in the very pass that
  * finds the leaf. Exclude verified table words before admitting those
- * pointers. Only the subsequent control-flow walk emits table symbols. */
+ * pointers. The leaf may also lie unreached inside another function, which
+ * ends there once the pointer to it is admitted. Only the subsequent
+ * control-flow walk emits table symbols. */
 static void probe_uncovered_switches(Image* image, const u8* covered) {
     for (size_t t = 0; t < image->text_count; ++t) {
         const Range* r = &image->text[t];
@@ -695,21 +975,55 @@ static void probe_uncovered_switches(Image* image, const u8* covered) {
         for (u32 off = 0; off < r->size; off += 4u) {
             const u32 a = r->address + off;
             const u32 raw = be32(r->bytes + off);
-            if (!covered[base + off / 4u] && raw == 0x4E800420u && a > first) {
+            const u8 state = covered[base + off / 4u];
+            const bool unreached = !state || state == COVERED_INSIDE;
+            if (unreached && raw == 0x4E800420u && a > first && !branch_table_containing(image, a + 4u)) {
                 const u32 limit = next_boundary(image, a, ORIGIN_SEED | ORIGIN_HELPER);
-                recover_table(image, first, limit, a, true);
+                u32 cases = 0;
+                const SwitchState found = recover_table(image, first, limit, a, true) ? SWITCH_RECOVERED :
+                                          recover_switch(image, first, limit, a, true, &cases);
+                /* Without a bound and a table address it is a call through an
+                 * array of function pointers. */
+                if ((found == SWITCH_OPEN || (found == SWITCH_UNNAMED && cases)) && push(&image->open, first) &&
+                    !push(&image->open, limit))
+                    --image->open.count;
             }
-            if (covered[base + off / 4u] || !raw || is_terminator(raw))
+            if (!unreached || !raw || is_terminator(raw))
                 first = a + 4u;
         }
     }
 }
 
+/* Whether a relocated field completes an address in a register: the low half
+ * in addi, addic or ori. In a load or store it is a place to access. */
+bool dr_discovery_forms_address(u32 raw) {
+    const u32 primary = raw >> 26;
+    return primary == 24u || ((primary == 12u || primary == 14u) && (raw >> 16 & 31u));
+}
+
+/* Whether the target may be a case of a switch whose table was not found: it
+ * lies in code with such a switch, and is the word behind the bctr or stands
+ * in the data next to another address in that code. */
+static bool may_be_case(const Image* image, const DrDiscoveryPointer* p) {
+    for (size_t i = 0; i < image->open.count; i += 2u) {
+        const u32 start = image->open.items[i], size = image->open.items[i + 1u] - start;
+        u32 raw;
+        if (p->target - start >= size)
+            continue;
+        if (find_range(image->data, image->data_count, p->site)
+                ? named_word(image, p->site - 4u) - start < size || named_word(image, p->site + 4u) - start < size
+                : read_word(image, p->target - 4u, &raw) && raw == 0x4E800420u)
+            return true;
+    }
+    return false;
+}
+
 /* Code addresses stored in data, outside every known function body or in the
  * unreached words at the end of one. A word that the loader relocates to a code
- * address is stronger evidence: from data it also names a function inside a
- * body, either unreached or reached only through a call that never returns or
- * a `b $+4`. A plain word there can be a case of a switch not recovered. */
+ * address is stronger evidence, and so is an address that relocated code
+ * forms: it also names a function inside a body, either unreached or reached
+ * only through a call that never returns or a `b $+4`. A plain word there can
+ * be a case of a switch not recovered. */
 static bool seed_pointers(Image* image, const u8* covered) {
     bool changed = false;
     for (size_t i = 0; i < image->pointer_count; ++i) {
@@ -719,11 +1033,14 @@ static bool seed_pointers(Image* image, const u8* covered) {
             branch_table_containing(image, p->target))
             continue;
         const bool reached = covered[index] == COVERED_REACHED;
-        if ((reached || covered[index] == COVERED_INSIDE) &&
-            !(image->relocated && find_range(image->data, image->data_count, p->site)))
-            continue;
+        if (reached || covered[index] == COVERED_INSIDE) {
+            u32 raw;
+            if (!image->relocated || (!find_range(image->data, image->data_count, p->site) &&
+                                      !(read_word(image, p->site & ~3u, &raw) && dr_discovery_forms_address(raw))))
+                continue;
+        }
         if (((!reached && entry_shape(image, p->target)) || (image->relocated && pointed_start(image, p->target))) &&
-            add_boundary(image, p->target, ORIGIN_POINTER))
+            !may_be_case(image, p) && add_boundary(image, p->target, ORIGIN_POINTER))
             changed = true;
     }
     for (size_t d = 0; !image->relocated && d < image->data_count; ++d) {
@@ -739,25 +1056,6 @@ static bool seed_pointers(Image* image, const u8* covered) {
         }
     }
     return changed;
-}
-
-/* Relocated code addresses that the host cannot enter: neither a function nor
- * the return of a call, which is a continuation of its function. */
-static size_t count_stray_pointers(const Image* image) {
-    size_t strays = 0;
-    for (size_t i = 0; i < image->pointer_count; ++i) {
-        const DrDiscoveryPointer* p = &image->pointers[i];
-        const u32 index = text_index(image, p->target);
-        u32 raw;
-        if (index == UINT32_MAX || image->extent[index] || in_table(image, p->site) || in_table(image, p->target) ||
-            branch_table_containing(image, p->target) || helper_containing(image, p->target) ||
-            !read_word(image, p->target, &raw) || !is_code(raw, p->target))
-            continue;
-        if (read_word(image, p->target - 4u, &raw) && ppc_decode(raw, p->target - 4u).lk)
-            continue;
-        ++strays;
-    }
-    return strays;
 }
 
 static bool seed_gaps(Image* image, const u8* covered) {
@@ -793,6 +1091,54 @@ static int symbol_order(const void* lhs, const void* rhs) {
     if (a->address != b->address)
         return a->address < b->address ? -1 : 1;
     return (int)a->kind - (int)b->kind;
+}
+
+static int pointer_order(const void* lhs, const void* rhs) {
+    const DrDiscoveryPointer* a = lhs;
+    const DrDiscoveryPointer* b = rhs;
+    if (a->site != b->site)
+        return a->site < b->site ? -1 : 1;
+    return a->target < b->target ? -1 : a->target > b->target;
+}
+
+/* Whether control passes from the last instruction of a function to the next
+ * word, `b $+4` excepted. */
+static bool runs_on(const Image* image, u32 address) {
+    const PPCInst in = instruction_at(image, address);
+    switch (in.op) {
+    case PPC_OP_B:
+        return in.lk;
+    case PPC_OP_BC: case PPC_OP_BCLR: case PPC_OP_BCCTR:
+        return in.lk || (in.bo & 0x14u) != 0x14u;
+    default:
+        return in.op != PPC_OP_RFI;
+    }
+}
+
+/* What the walk of the last pass left behind. */
+static bool take_notes(Image* image, DrDiscoveryNotes* notes) {
+    U32List into = {0};
+    for (size_t t = 0; t < image->text_count; ++t) {
+        const Range* r = &image->text[t];
+        for (u32 a = r->address; a < r->address + r->size; a += 4u) {
+            const u32 index = text_index(image, a), size = image->extent[index], next = a + size;
+            if (size && next < r->address + r->size && image->extent[index + size / 4u] &&
+                image->stamp[index + size / 4u - 1u] >= image->first_stamp && runs_on(image, next - 4u) &&
+                !push(&into, next - 4u)) {
+                free(into.items);
+                return false;
+            }
+        }
+    }
+    *notes = (DrDiscoveryNotes){image->open_switches.items, image->open_switches.count, into.items, into.count};
+    image->open_switches = (U32List){0};
+    return true;
+}
+
+void dr_discovery_notes_free(DrDiscoveryNotes* notes) {
+    free(notes->open_switches);
+    free(notes->runs_on);
+    *notes = (DrDiscoveryNotes){0};
 }
 
 static bool append(DrNativeSymbols* out, size_t* capacity, DrNativeSymbol symbol) {
@@ -832,7 +1178,6 @@ bool dr_discover_image_functions(const DrDiscoveryInput* input, DrNativeSymbols*
     Image image = {
         .text = input->text, .text_count = input->text_count,
         .data = input->data, .data_count = input->data_count,
-        .pointers = input->pointers, .pointer_count = input->pointer_count,
         .loaded = input->loaded, .loaded_count = input->loaded_count,
         .relocated = input->relocated, .branch_forms = input->branch_tables,
     };
@@ -844,8 +1189,14 @@ bool dr_discover_image_functions(const DrDiscoveryInput* input, DrNativeSymbols*
     image.stamp = calloc(image.text_words, sizeof(*image.stamp));
     image.extent = calloc(image.text_words, sizeof(*image.extent));
     image.tail = calloc(image.text_words, 1);
+    image.pointers = malloc((input->pointer_count + 1u) * sizeof(*image.pointers));
     u8* covered = calloc(image.text_words, 1);
-    bool ok = image.origin && image.stamp && image.extent && image.tail && covered &&
+    if (image.pointers && input->pointer_count) {
+        image.pointer_count = input->pointer_count;
+        memcpy(image.pointers, input->pointers, input->pointer_count * sizeof(*image.pointers));
+        qsort(image.pointers, image.pointer_count, sizeof(*image.pointers), pointer_order);
+    }
+    bool ok = image.origin && image.stamp && image.extent && image.tail && image.pointers && covered &&
               (!input->branch_tables || find_branch_tables(&image));
     size_t capacity = 0;
     if (!ok)
@@ -869,6 +1220,7 @@ bool dr_discover_image_functions(const DrDiscoveryInput* input, DrNativeSymbols*
     for (int pass = 0; pass < MAX_PASSES && !settled; ++pass) {
         bool tails = false;
         image.table_count = 0;
+        image.open.count = image.open_switches.count = 0;
         compute_extents(&image, weak ? ORIGIN_SEED : ORIGIN_STRONG, &tails);
         if (tails)
             continue;
@@ -916,7 +1268,8 @@ bool dr_discover_image_functions(const DrDiscoveryInput* input, DrNativeSymbols*
     }
     for (size_t i = 0; i < image.table_count && ok; ++i) {
         ok = append(result, &capacity, (DrNativeSymbol){image.tables[i].address, image.tables[i].count * 4u,
-                                                         DR_NATIVE_JUMP_TABLE, 0});
+                                                         image.tables[i].relative ? DR_NATIVE_RELATIVE_JUMP_TABLE :
+                                                                                    DR_NATIVE_JUMP_TABLE, 0});
         ++local.jump_tables;
     }
     for (size_t i = 0; i < image.branch_table_count && ok; ++i) {
@@ -930,7 +1283,7 @@ bool dr_discover_image_functions(const DrDiscoveryInput* input, DrNativeSymbols*
         for (u32 i = 0; i < image.text_words; ++i)
             local.covered_bytes += covered[i] ? 4u : 0u;
         local.text_bytes = image.text_words * 4u;
-        local.stray_pointers = count_stray_pointers(&image);
+        ok = !input->notes || take_notes(&image, input->notes);
     }
 
 done:
@@ -938,6 +1291,10 @@ done:
     free(image.stamp);
     free(image.extent);
     free(image.tail);
+    free(image.pointers);
+    free(image.unnamed.items);
+    free(image.open.items);
+    free(image.open_switches.items);
     free(image.tables);
     free(image.branch_tables);
     free(image.work.items);
@@ -963,8 +1320,8 @@ bool dr_write_discovered_symbols(FILE* out, const DrNativeSymbols* symbols) {
     for (size_t i = 0; i < symbols->count; ++i) {
         const DrNativeSymbol* s = &symbols->entries[i];
         int written;
-        if (s->kind == DR_NATIVE_BRANCH_TABLE) {
-            continue; /* code of its function; dtk has no such symbol */
+        if (s->kind == DR_NATIVE_BRANCH_TABLE || s->kind == DR_NATIVE_RELATIVE_JUMP_TABLE) {
+            continue; /* dtk has no such symbol; the first is code of its function */
         } else if (s->kind == DR_NATIVE_FUNCTION) {
             written = fprintf(out, "fn_%08X = .text:0x%08X; // type:function size:0x%X scope:global align:4\n",
                               s->address, s->address, s->size);
