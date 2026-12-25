@@ -472,7 +472,7 @@ static int agreement(void) {
         fx.main, fx.leaf, fx.branch_switch, fx.carry_switch, fx.table_switch, fx.loop, fx.indirect, fx.call_import,
         fx.tail_import, fx.trap, fx.restore_tail, fx.other, fx.stale_call, fx.stale_tail, fx.stale_field,
         fx.stale_switch, fx.loaded_word, fx.spill, fx.spill_tail, fx.spill_if,
-        fx.merge, fx.merge_into, fx.merge_call,
+        fx.merge, fx.merge_into, fx.merge_call, fx.call_table,
     };
     enum { FRAME = 80 };
     const u32 frame = STACK - 64u;
@@ -529,6 +529,10 @@ static int control(void) {
         cpu.state.gpr[3] = i;
         run(&cpu);
         CHECK(cpu.state.gpr[3] == (i < 3 ? 11u + 10u * i : 41u) && !interpreted);
+        cpu = start(fx.call_table);
+        cpu.state.gpr[3] = i;
+        run(&cpu);
+        CHECK(cpu.state.gpr[3] == (i < 3 ? 12u + 10u * i : 42u) && cpu.work == (i < 3 ? 10u : 4u) && !interpreted);
     }
 
     /* Compiled code goes where the relocations of the module say, as the loaded

@@ -69,4 +69,7 @@ typedef struct {
 DrNativeTransfer dr_native_transfer(const DrNativeSymbols* symbols,
                                     const DrNativeSymbol* function, const PPCInst* instruction);
 
+/* Whether control can pass from the instruction to the word behind it. */
+bool dr_native_falls_through(const PPCInst* instruction);
+
 #endif

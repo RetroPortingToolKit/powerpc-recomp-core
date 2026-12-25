@@ -47,6 +47,7 @@ typedef struct {
     u32 other, stale_call, stale_tail, stale_field, stale_switch, stale_table, loaded_word;
     u32 save_gpr, rest_gpr, save_fpr, rest_fpr, spill, spill_tail, spill_if;
     u32 merge, merge_into, merge_call; /* the last two enter the first one inside */
+    u32 call_table, called; /* a tail call through an array of the three functions at `called` */
     u32 distance; /* three halves relative to themselves, in .rodata */
     u32 case_table;
     u32 words[FX_MAX_WORDS];
@@ -294,8 +295,9 @@ static void fx_branch_switch(Fx* f, bool carry) {
     }
 }
 
-/* A switch over a table of addresses in read-only data. The words of a stale
- * table all name the default case; its relocations name the right ones. */
+/* A switch over a table of addresses in read-only data, whose cases go on at a
+ * common end. The words of a stale table all name the default case; its
+ * relocations name the right ones. */
 static void fx_table_switch(Fx* f, bool stale) {
     const u32 table = FX_RODATA + f->rodata_count * 4u, blocks = fx_pc(f) + 8u * 4u;
     fx_put(f, FX_D(10, 0, 3, 2));
@@ -312,6 +314,29 @@ static void fx_table_switch(Fx* f, bool stale) {
             f->rodata[f->rodata_count++] = stale ? blocks + 6u * 4u : fx_pc(f);
         }
         fx_put(f, FX_LI(3, 11u + 10u * i));
+        fx_put(f, i < 3 ? FX_B(fx_pc(f), blocks + 7u * 4u) : FX_BLR);
+    }
+}
+
+/* The same instructions as a call through an array of functions, each of which
+ * is complete and named by nothing else. */
+static void fx_call_table(Fx* f) {
+    const u32 table = FX_RODATA + f->rodata_count * 4u, otherwise = fx_pc(f) + 8u * 4u;
+    fx_put(f, FX_D(10, 0, 3, 2));
+    fx_put(f, FX_BC(12, 1, fx_pc(f), otherwise));
+    fx_field(f, FX_D(15, 4, 0, FX_HA(table)), FX_SYM_RODATA, 6, table - FX_RODATA);
+    fx_put(f, FX_X(21, 3, 0, 2, 0, 0) | 29u << 1);
+    fx_field(f, FX_D(14, 4, 4, FX_LO(table)), FX_SYM_RODATA, 4, table - FX_RODATA);
+    fx_put(f, FX_X(31, 4, 4, 0, 23, 0));
+    fx_put(f, FX_MTSPR(9, 4));
+    fx_put(f, FX_BCTR);
+    fx_put(f, FX_LI(3, 42));
+    fx_put(f, FX_BLR);
+    f->called = fx_pc(f);
+    for (u32 i = 0; i < 3; ++i) {
+        f->data_relocs[f->data_reloc_count++] = (FxReloc){table + 4u * i, FX_SYM_TEXT, 1, (s32)(fx_pc(f) - FX_TEXT)};
+        f->rodata[f->rodata_count++] = fx_pc(f);
+        fx_put(f, FX_LI(3, 12u + 10u * i));
         fx_put(f, FX_BLR);
     }
 }
@@ -533,6 +558,8 @@ static inline void fx_code(Fx* f) {
     fx_put(f, FX_D(14, 3, 3, 1));
     fx_put(f, FX_MTSPR(8, 30));
     fx_put(f, FX_BLR);
+    f->call_table = fx_start(f);
+    fx_call_table(f);
     while (fx_pc(f) < FX_CASES)
         fx_put(f, 0);
 }

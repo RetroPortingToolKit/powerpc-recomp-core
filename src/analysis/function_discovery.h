@@ -38,11 +38,23 @@ typedef struct {
     u32 target;
 } DrDiscoveryPointer;
 
-/* What discovery saw and could not turn into functions, for a front end that
- * reports it. Both by address of a branch or last instruction. */
+/* What a bctr, a computed branch that is no call, turned out to be. */
+typedef enum {
+    DR_BRANCH_UNKNOWN,
+    DR_BRANCH_POINTER, /* to a function that a variable, a table of functions or the caller names */
+    DR_BRANCH_SWITCH,  /* to the cases of a recovered table */
+} DrComputedBranch;
+
 typedef struct {
-    u32* open_switches; /* a bctr that selects a case and whose table was not found */
-    size_t open_switch_count;
+    u32 address;
+    DrComputedBranch kind;
+} DrDiscoveryBranch;
+
+/* What discovery saw, for a front end that reports it, by address. Only an
+ * image with relocations has all its branches here. */
+typedef struct {
+    DrDiscoveryBranch* branches;
+    size_t branch_count;
     u32* runs_on; /* the reached end of a function, when it runs into the next one */
     size_t runs_on_count;
 } DrDiscoveryNotes;

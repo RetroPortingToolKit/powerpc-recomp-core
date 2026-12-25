@@ -251,3 +251,14 @@ DrNativeTransfer dr_native_transfer(const DrNativeSymbols* symbols,
     }
     return edge;
 }
+
+bool dr_native_falls_through(const PPCInst* in) {
+    switch (in->op) {
+    case PPC_OP_B:
+        return in->lk;
+    case PPC_OP_BC: case PPC_OP_BCLR: case PPC_OP_BCCTR:
+        return in->lk || (in->bo & 0x14u) != 0x14u;
+    default:
+        return in->op != PPC_OP_RFI;
+    }
+}

@@ -232,7 +232,7 @@ static int test_named_functions(void) {
 #define IF_GREATER(from, to) (0x41810000u | (((u32)(to) - (u32)(from)) * 4u & 0xfffcu))
 #define IF_EQUAL(from, to) (0x41820000u | (((u32)(to) - (u32)(from)) * 4u & 0xfffcu))
 
-enum { PROGRAM_WORDS = 24, PROGRAM_DATA = 6, PROGRAM_POINTERS = 8 };
+enum { PROGRAM_WORDS = 32, PROGRAM_DATA = 6, PROGRAM_POINTERS = 8 };
 #define NOTHING 0xffffffffu
 typedef struct {
     const char* name;
@@ -242,9 +242,10 @@ typedef struct {
     size_t pointer_count;
     Extent extents[6];
     size_t extent_count;
-    u32 table, table_size; /* the word of data where the only table begins */
+    u32 table, table_size; /* the word of data where the first table begins */
     DrNativeSymbolKind table_kind;
-    u32 open, runs_on;     /* the word of the only one, or NOTHING */
+    size_t tables, switches, calls; /* recovered tables, and the bctrs of each kind */
+    u32 unknown, runs_on;           /* the word of the only one, or NOTHING */
 } Program;
 
 /* A data word that the loader sets to a code address. */
@@ -260,10 +261,19 @@ static int check_symbols(const Program* p, const DrNativeSymbols* s, const DrDis
     for (size_t i = 0; i < s->count; ++i)
         tables += s->entries[i].kind != DR_NATIVE_FUNCTION;
     const DrNativeSymbol* table = dr_native_symbol_at(s, SITES + p->table * 4u);
-    CHECK(tables == (p->table_size != 0), "%zu tables", tables);
+    CHECK(tables == p->tables, "%zu tables", tables);
     CHECK(!p->table_size || (table && table->kind == p->table_kind && table->size == p->table_size), "table not recovered");
-    CHECK(notes->open_switch_count == (p->open != NOTHING) &&
-          (p->open == NOTHING || notes->open_switches[0] == PLACE(p->open)), "%zu open switches", notes->open_switch_count);
+    size_t kinds[3] = {0};
+    u32 unknown = 0;
+    for (size_t i = 0; i < notes->branch_count; ++i) {
+        ++kinds[notes->branches[i].kind];
+        if (notes->branches[i].kind == DR_BRANCH_UNKNOWN)
+            unknown = notes->branches[i].address;
+    }
+    CHECK(kinds[DR_BRANCH_SWITCH] == p->switches && kinds[DR_BRANCH_POINTER] == p->calls &&
+          kinds[DR_BRANCH_UNKNOWN] == (p->unknown != NOTHING) && (p->unknown == NOTHING || unknown == PLACE(p->unknown)),
+          "%zu switches, %zu calls through pointers, %zu unknown", kinds[DR_BRANCH_SWITCH], kinds[DR_BRANCH_POINTER],
+          kinds[DR_BRANCH_UNKNOWN]);
     CHECK(notes->runs_on_count == (p->runs_on != NOTHING) &&
           (p->runs_on == NOTHING || notes->runs_on[0] == PLACE(p->runs_on)), "%zu run on", notes->runs_on_count);
     return 1;
@@ -352,7 +362,8 @@ static int test_switch(int form, bool hidden) {
     const u32 cases = LEAF + form_words[form], end = cases + 6u, table = SITES + TABLE * 4u;
     const bool relative = form >= RELATIVE;
     const u32 targets[3] = {cases, cases + 2u, cases + 3u};
-    Program p = {.name = names[form], .words = end + 2u, .table = TABLE, .table_size = 12, .open = NOTHING, .runs_on = NOTHING,
+    Program p = {.name = names[form], .words = end + 2u, .table = TABLE, .table_size = 12, .tables = 1, .switches = 1,
+                 .unknown = NOTHING, .runs_on = NOTHING,
                  .table_kind = relative ? DR_NATIVE_RELATIVE_JUMP_TABLE : DR_NATIVE_JUMP_TABLE};
     p.code[0] = CALL(0, hidden ? 3 : LEAF);
     p.code[1] = 0x4E800020u;
@@ -379,10 +390,10 @@ static int test_switch(int form, bool hidden) {
     return check_program(&p);
 }
 
-/* The table address comes from the caller, so only the relocations show the
- * table: three addresses in a row that name the function with the switch. With
- * one of them elsewhere it is no table of that switch. Nothing is split then,
- * and the switch is noted. */
+/* The code does not show the table address, so only the relocations show the
+ * table: three addresses in a row that name parts of the function with the
+ * switch. With one of them elsewhere it is no table of that switch. Nothing is
+ * split then, and the branch is unknown. */
 static int test_unnamed_table(bool complete) {
     static const u32 code[] = {
         CALL(0, 3), 0x4E800020u, 0,
@@ -393,7 +404,8 @@ static int test_unnamed_table(bool complete) {
         0x38630001u, 0x4E800020u,
     };
     Program p = {.name = complete ? "unnamed table" : "incomplete table", .words = sizeof(code) / 4, .table = 1,
-                 .table_size = complete ? 12 : 0, .table_kind = DR_NATIVE_JUMP_TABLE, .open = complete ? NOTHING : 9,
+                 .table_size = complete ? 12 : 0, .table_kind = DR_NATIVE_JUMP_TABLE, .tables = complete, .switches = complete,
+                 .unknown = complete ? NOTHING : 9,
                  .runs_on = NOTHING, .extents = {{0, 8}, {3, 56}}, .extent_count = 2};
     memcpy(p.code, code, sizeof(code));
     name_word(&p, 1, 10);
@@ -402,10 +414,93 @@ static int test_unnamed_table(bool complete) {
     return check_program(&p);
 }
 
+/* The same, and nothing before the bctr reaches a word behind the cases or in
+ * them. They are named one by one: still no functions of their own. */
+static int test_unknown_switch(void) {
+    static const u32 code[] = {
+        CALL(0, 3), 0x4E800020u, 0,
+        0x7C7E1B78u, 0x28030001u, 0x4081000Cu,                       /* mr r30,r3; cmplwi r3,1; ble 8 */
+        0x38600009u, 0x4E800020u,
+        0x5460103Au, 0x7C1E002Eu, 0x7C0903A6u, 0x4E800420u,
+        0x38600001u, JUMP(13, 16), 0x38600002u, JUMP(15, 16),
+        0x38630001u, 0x4E800020u,
+    };
+    Program p = {.name = "unknown switch", .words = sizeof(code) / 4, .unknown = 11, .runs_on = NOTHING,
+                 .extents = {{0, 8}, {3, 60}}, .extent_count = 2};
+    memcpy(p.code, code, sizeof(code));
+    name_word(&p, 0, 12);
+    name_word(&p, 2, 14);
+    return check_program(&p);
+}
+
+/* Two switches of one function close to each other, the second one without the
+ * lwzx of the first. The second leads back to a case of the first. */
+static int test_two_switches(void) {
+    Program p = {.name = "two switches", .words = 32, .table = 0, .table_size = 12, .table_kind = DR_NATIVE_JUMP_TABLE,
+                 .tables = 2, .switches = 2, .unknown = NOTHING, .runs_on = NOTHING,
+                 .extents = {{0, 8}, {3, 116}}, .extent_count = 2};
+    static const u32 targets[6] = {11, 13, 13, 24, 26, 26};
+    p.code[0] = CALL(0, 3);
+    p.code[1] = 0x4E800020u;
+    CHECK(put_switch(p.code, 3, INDEXED, SITES, 30) == 8 && put_switch(p.code, 15, SUMMED, SITES + 12u, 28) == 9, "switch size");
+    for (u32 i = 0; i < 2; ++i) {
+        const u32 at = i ? 24 : 11, end = i ? 28 : 15;
+        p.code[at] = 0x38600001u;
+        p.code[at + 1u] = JUMP(at + 1u, end);
+        p.code[at + 2u] = 0x38600002u;
+        p.code[at + 3u] = JUMP(at + 3u, end);
+    }
+    p.code[28] = 0x2C030000u; /* cmpwi r3,0 */
+    p.code[29] = IF_EQUAL(29, 11);
+    p.code[30] = 0x38630001u;
+    p.code[31] = 0x4E800020u;
+    for (u32 i = 0; i < 6; ++i)
+        name_word(&p, i, targets[i]);
+    return check_program(&p);
+}
+
+/* A tail call through an array of three small functions that only the array
+ * names. They follow the caller, so the array looks like the table of a switch;
+ * but each is complete in itself, and others may call it through the array. */
+enum { ITS_OWN_ARRAY, INDEX_FIRST, OF_THE_CALLER, WITHOUT_BOUND, WITH_ANOTHER, ARRAYS };
+static int test_call_table(int form) {
+    static const char* const names[ARRAYS] = {"array of functions", "array of functions, index first", "array of the caller",
+                                              "array without a bound", "array with a function from elsewhere"};
+    enum { AT = 3, BEHIND = 13 };
+    Program p = {.name = names[form], .words = BEHIND + 6, .calls = 1, .unknown = NOTHING, .runs_on = NOTHING,
+                 .extents = {{0, 8}, {AT, 40}, {BEHIND, 8}, {BEHIND + 2, 8}, {BEHIND + 4, 8}}, .extent_count = 5};
+    static const u32 bounded[8] = {0x28030002u, IF_GREATER(AT + 1, 11), 0x60000000u, 0x60000000u, 0x5460103Au, 0x7C1E002Eu,
+                                   0x7C0903A6u, 0x4E800420u};
+    p.code[0] = CALL(0, AT);
+    p.code[1] = 0x4E800020u;
+    if (form == ITS_OWN_ARRAY || form == WITH_ANOTHER)
+        CHECK(put_switch(p.code, AT, INDEXED, SITES + 4u, 11) == 8, "switch size");
+    else
+        memcpy(p.code + AT, bounded, sizeof(bounded));
+    if (form == INDEX_FIRST) {
+        p.code[AT + 3] = 0x546C103Au;                    /* slwi r12,r3,2 */
+        p.code[AT + 4] = 0x3D8C0000u | HIGH(SITES + 4u); /* addis r12,r12 */
+        p.code[AT + 5] = 0x800C0000u | LOW(SITES + 4u);  /* lwz r0,(r12) */
+    } else if (form == OF_THE_CALLER || form == WITHOUT_BOUND) {
+        p.code[AT + 2] = 0x7C9E2378u; /* mr r30,r4 */
+        if (form == WITHOUT_BOUND)
+            p.code[AT] = 0x2C030002u; /* cmpwi r3,2 */
+    }
+    for (u32 i = 0; i < 4; ++i) {
+        p.code[11 + 2 * i] = 0x38600000u + i;
+        p.code[12 + 2 * i] = 0x4E800020u;
+        if (i)
+            name_word(&p, i, i == 3 && form == WITH_ANOTHER ? 0 : BEHIND + 2 * (i - 1));
+    }
+    if (form == WITH_ANOTHER)
+        name_word(&p, 5, BEHIND + 4);
+    return check_program(&p);
+}
+
 /* INNER lies behind a jump over it and only the operands of lis and addi, or
  * of lis and ori, name it. In a load the same operands are a place in memory. */
 static int test_formed_address(u32 low, bool formed) {
-    Program p = {.name = formed ? "formed address" : "loaded address", .words = 10, .open = NOTHING, .runs_on = NOTHING,
+    Program p = {.name = formed ? "formed address" : "loaded address", .words = 10, .unknown = NOTHING, .runs_on = NOTHING,
                  .code = {CALL(0, 3), 0x4E800020u, 0, 0x3C600000u | HIGH(PLACE(6)), low | LOW(PLACE(6)), JUMP(5, 8),
                           0x38600004u, 0x4E800020u, 0x38600005u, 0x4E800020u},
                  .pointers = {{PLACE(3) + 2u, PLACE(6)}, {PLACE(4) + 2u, PLACE(6)}}, .pointer_count = 2};
@@ -418,7 +513,7 @@ static int test_formed_address(u32 low, bool formed) {
 /* A named function between the parts of another: control crosses from its
  * second word into the last part, and from the middle part into that word. */
 static int test_crossing_branches(void) {
-    Program p = {.name = "crossing branches", .words = 13, .open = NOTHING, .runs_on = NOTHING,
+    Program p = {.name = "crossing branches", .words = 13, .unknown = NOTHING, .runs_on = NOTHING,
                  .code = {CALL(0, 3), 0x4E800020u, 0, 0x2C030000u, IF_EQUAL(4, 8), JUMP(5, 10),
                           0x38600001u, JUMP(7, 11), 0x38600002u, JUMP(9, 7), 0x38600003u, 0x38630001u, 0x4E800020u},
                  .extents = {{0, 8}, {3, 12}, {6, 8}, {8, 8}, {10, 12}}, .extent_count = 5};
@@ -428,7 +523,7 @@ static int test_crossing_branches(void) {
 
 /* An adjustment that runs into the method it is for. */
 static int test_running_on(void) {
-    Program p = {.name = "running on", .words = 7, .open = NOTHING, .runs_on = 3,
+    Program p = {.name = "running on", .words = 7, .unknown = NOTHING, .runs_on = 3,
                  .code = {CALL(0, 3), 0x4E800020u, 0, 0x3863FFF8u, 0x9421FFF0u, 0x38210010u, 0x4E800020u},
                  .extents = {{0, 8}, {3, 4}, {4, 12}}, .extent_count = 3};
     name_word(&p, 0, 4);
@@ -439,7 +534,10 @@ static int test_programs(void) {
     for (int form = 0; form < FORMS; ++form)
         if (!test_switch(form, false) || !test_switch(form, true))
             return 0;
-    return test_unnamed_table(true) && test_unnamed_table(false) &&
+    for (int form = 0; form < ARRAYS; ++form)
+        if (!test_call_table(form))
+            return 0;
+    return test_unnamed_table(true) && test_unnamed_table(false) && test_unknown_switch() && test_two_switches() &&
            test_formed_address(0x38630000u, true) &&  /* addi r3,r3 */
            test_formed_address(0x60630000u, true) &&  /* ori r3,r3 */
            test_formed_address(0x80630000u, false) && /* lwz r3,(r3) */
