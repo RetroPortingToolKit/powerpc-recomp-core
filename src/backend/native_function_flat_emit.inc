@@ -358,6 +358,12 @@ static void emit_flat_return(FILE* out, const NativeRegisters* regs) {
     fputs("    cpu->state.pc = lr & ~3u;\n    return;\n", out);
 }
 
+/* The statement that enters another function of the module. */
+static void flat_callee(char* out, size_t size, u32 address, const char* suffix) {
+    snprintf(out, size, "{ extern void dr_native_%08X%s(DrNativeCpu*, u8*); dr_native_%08X%s(cpu, mem); }",
+             address, suffix, address, suffix);
+}
+
 /* `callee` is a statement that enters the target. */
 static void emit_flat_call(FILE* out, const PPCInst* in, const char* callee, const NativeRegisters* regs) {
     emit_flat_publish(out, regs, 0);
@@ -425,8 +431,7 @@ static void emit_flat_transfer(FILE* out, const PPCInst* in, const DrNativeSymbo
         fprintf(out, "    goto loc_%08X;\n", edge.target);
         break;
     case DR_NATIVE_BRANCH_FUNCTION: case DR_NATIVE_CALL_FUNCTION:
-        snprintf(callee, sizeof(callee), "{ extern void dr_native_%08X%s(DrNativeCpu*, u8*); dr_native_%08X%s(cpu, mem); }",
-                 edge.target, regs->suffix, edge.target, regs->suffix);
+        flat_callee(callee, sizeof(callee), edge.target, regs->suffix);
         emit_flat_call(out, in, callee, regs);
         break;
     case DR_NATIVE_RETURN:

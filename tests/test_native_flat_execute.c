@@ -583,6 +583,26 @@ static int control(void) {
     run(&cpu);
     CHECK(cpu.state.gpr[3] == 51u && cpu.work == 9u && !interpreted);
 
+    /* A function that ends without a branch goes on in the next one, without
+     * the base loop and through the gate of the next one. */
+    const DrNativeEntry* follower = entry_containing(fx.restore + 4u + FLAT_BIAS);
+    CHECK(follower && follower->address == fx.restore + 4u);
+    for (u8 gated = 0; gated < 2u; ++gated) {
+        guest_write(STACK - 12u, 0x29u, 4);
+        guest_write(STACK - 8u, 0x30u, 4);
+        guest_write(STACK - 4u, 0x31u, 4);
+        guest_write(STACK + 4u, STOP, 4);
+        module->gates[follower - module->entries] = gated;
+        cpu = start(fx.restore);
+        cpu.state.gpr[11] = STACK;
+        cpu.state.gpr[1] = 0;
+        dr_native_linked(&cpu, cpu.state.pc)(&cpu, window);
+        CHECK(cpu.state.pc == STOP && cpu.state.gpr[29] == 0x29u && diverted == gated && cpu.work == (gated ? 1u : 7u));
+        CHECK(gated ? cpu.state.gpr[3] == 77u && !cpu.state.gpr[30]
+                    : cpu.state.gpr[30] == 0x30u && cpu.state.gpr[31] == 0x31u && cpu.state.gpr[1] == STACK);
+    }
+    module->gates[follower - module->entries] = 0;
+
     /* The deadline is looked at on entry and at each loop head. */
     cpu = start(fx.loop);
     cpu.state.gpr[4] = 50;

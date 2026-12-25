@@ -954,10 +954,20 @@ static void emit_flat_function(FILE* out, const DrNativeSymbols* symbols, const 
         else
             emit_flat_transfer(out, in, symbols, edge, emission, regs);
     }
-    /* Falling off the end continues at the next guest address. */
+    /* Falling off the end continues at the next guest address: a tail call when
+     * a function starts there, else the base loop's. */
+    const u32 next = entry + function->size;
+    const DrNativeSymbol* follower = dr_native_symbol_at(symbols, next);
     regs->dirty = UINT64_MAX;
     emit_flat_publish(out, regs, 0);
-    fprintf(out, "    cpu->state.pc = DR_NATIVE_GUEST_PC(0x%08Xu);\n    return;\n", entry + function->size);
+    if (flow[count - 1u].reached && dr_native_falls_through(&instructions[count - 1u]) &&
+        follower && follower->kind == DR_NATIVE_FUNCTION) {
+        char callee[160];
+        flat_callee(callee, sizeof(callee), next, suffix);
+        fprintf(out, "    %s\n    return;\n", callee);
+    } else {
+        fprintf(out, "    cpu->state.pc = DR_NATIVE_GUEST_PC(0x%08Xu);\n    return;\n", next);
+    }
     emit_flat_exit_block(out, regs);
     fprintf(out, "}\nvoid dr_native_%08X%s(DrNativeCpu* cpu, u8* mem) {\n"
                  "    if (DR_NATIVE_UNLIKELY(DR_NATIVE_GATE(%zu))) {\n"
