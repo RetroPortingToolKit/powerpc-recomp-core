@@ -47,9 +47,10 @@ typedef enum {
     DR_NATIVE_SYSTEM_CALL, DR_NATIVE_RFI,
 } DrNativeSystemOp;
 
-/* Interior entry points: after each guest call, and each local loop head. In a
- * run of register save or restore helpers, every instruction. run enters the
- * body at state.pc, which must be one of them. */
+/* The entry points of a body behind its gate: its start, after each guest call,
+ * each local loop head, and each address inside that the module names. In a run
+ * of register save or restore helpers, every instruction. run enters the body
+ * at state.pc, which must be one of them. */
 typedef struct {
     DrNativeFunction run;
     size_t count;

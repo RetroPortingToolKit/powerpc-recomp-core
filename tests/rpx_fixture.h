@@ -48,6 +48,7 @@ typedef struct {
     u32 save_gpr, rest_gpr, save_fpr, rest_fpr, spill, spill_tail, spill_if;
     u32 merge, merge_into, merge_call; /* the last two enter the first one inside */
     u32 call_table, called; /* a tail call through an array of the three functions at `called` */
+    u32 rejoin, rejoin_case, sum;
     u32 distance; /* three halves relative to themselves, in .rodata */
     u32 case_table;
     u32 words[FX_MAX_WORDS];
@@ -560,6 +561,26 @@ static inline void fx_code(Fx* f) {
     fx_put(f, FX_BLR);
     f->call_table = fx_start(f);
     fx_call_table(f);
+    /* Goes to an address in r12 that nothing shows. At rejoin_case it is a place
+     * inside: that sets r4 and joins the way that leaves r4 as it was. */
+    f->rejoin = fx_start(f);
+    f->rejoin_case = f->rejoin + 20u;
+    const u32 common = f->rejoin + 32u;
+    f->sum = f->rejoin + 48u;
+    fx_put(f, FX_MFSPR(30, 8));
+    fx_put(f, FX_D(11, 0, 3, 0));
+    fx_put(f, FX_BC(12, 2, fx_pc(f), common));
+    fx_put(f, FX_MTSPR(9, 12));
+    fx_put(f, FX_BCTR);
+    fx_put(f, FX_BL(fx_pc(f), f->leaf));
+    fx_put(f, FX_LI(4, 5));
+    fx_put(f, FX_B(fx_pc(f), common));
+    fx_put(f, FX_BL(fx_pc(f), f->sum));
+    fx_put(f, FX_D(14, 3, 3, 1));
+    fx_put(f, FX_MTSPR(8, 30));
+    fx_put(f, FX_BLR);
+    fx_put(f, FX_X(31, 3, 3, 4, 266, 0));                               /* add r3,r3,r4 */
+    fx_put(f, FX_BLR);
     while (fx_pc(f) < FX_CASES)
         fx_put(f, 0);
 }

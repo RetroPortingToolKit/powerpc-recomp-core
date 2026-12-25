@@ -472,7 +472,7 @@ static int agreement(void) {
         fx.main, fx.leaf, fx.branch_switch, fx.carry_switch, fx.table_switch, fx.loop, fx.indirect, fx.call_import,
         fx.tail_import, fx.trap, fx.restore_tail, fx.other, fx.stale_call, fx.stale_tail, fx.stale_field,
         fx.stale_switch, fx.loaded_word, fx.spill, fx.spill_tail, fx.spill_if,
-        fx.merge, fx.merge_into, fx.merge_call, fx.call_table,
+        fx.merge, fx.merge_into, fx.merge_call, fx.call_table, fx.rejoin,
     };
     enum { FRAME = 80 };
     const u32 frame = STACK - 64u;
@@ -569,6 +569,19 @@ static int control(void) {
         CHECK(cpu.state.gpr[3] == (other ? 2u : 43u) && cpu.state.gpr[5] == (other ? 0u : 7u) &&
               cpu.work == (other ? 7u : 11u) && !interpreted);
     }
+
+    /* A place that nothing names is reached through the interpreter. From the
+     * next return point on it runs compiled, with all that was set there. */
+    cpu = start(fx.rejoin);
+    cpu.state.gpr[3] = 1;
+    cpu.state.gpr[4] = 50;
+    cpu.state.gpr[12] = fx.rejoin_case + FLAT_BIAS;
+    run(&cpu);
+    CHECK(cpu.state.gpr[3] == 12u && cpu.state.gpr[4] == 5u && cpu.work == 16u && interpreted == 1u);
+    cpu = start(fx.rejoin);
+    cpu.state.gpr[4] = 50;
+    run(&cpu);
+    CHECK(cpu.state.gpr[3] == 51u && cpu.work == 9u && !interpreted);
 
     /* The deadline is looked at on entry and at each loop head. */
     cpu = start(fx.loop);

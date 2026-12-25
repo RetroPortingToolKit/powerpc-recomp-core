@@ -103,10 +103,13 @@ static bool native_merge_register_flow(NativeRegisterFlow* instruction,u64 dirty
 
 /* The generated function has normal entries and compiler-known local
  * transfers. A returning call publishes and reloads the bank. A conditional
- * call may also bypass both, in which case its incoming writes stay live. */
+ * call may also bypass both, in which case its incoming writes stay live.
+ * The host enters at the start and at each of the points, with the complete
+ * state and nothing written yet. Code that none of them reaches never runs. */
 static NativeRegisterFlow* native_register_flow(const DrNativeSymbols* symbols,
                                 const DrNativeSymbol* function,const PPCInst* instructions,
-                                u32 count,const DrNativeEmission* emission) {
+                                u32 count,const DrNativeEmission* emission,
+                                const u32* points,size_t point_count) {
     NativeRegisterFlow* flow=calloc(count,sizeof(*flow));
     if (!flow)
         return NULL;
@@ -132,9 +135,8 @@ static NativeRegisterFlow* native_register_flow(const DrNativeSymbols* symbols,
     }
 
     flow[0].reached=true;
-    for(size_t i=first_interior(emission,function->address);
-        i<emission->interior_count && emission->interior[i]-function->address<function->size;++i)
-        flow[(emission->interior[i]-function->address)/4u].reached=true;
+    for(size_t i=0;i<point_count;++i)
+        flow[(points[i]-function->address)/4u].reached=true;
     bool changed;
     do {
         changed=false;

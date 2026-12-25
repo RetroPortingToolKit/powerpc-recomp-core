@@ -199,6 +199,10 @@ static int check_discovery(const Fx* f, const RpxModule* module, const RpxPlan* 
         function = dr_native_symbol_at(&symbols, f->called + 8u * i);
         CHECK(function && function->kind == DR_NATIVE_FUNCTION && function->size == 8u);
     }
+    function = dr_native_symbol_at(&symbols, f->rejoin);
+    CHECK(function && function->kind == DR_NATIVE_FUNCTION && function->size == 48u);
+    function = dr_native_symbol_at(&symbols, f->sum);
+    CHECK(function && function->size == 8u);
     function = dr_native_symbol_at(&symbols, f->save_gpr);
     CHECK(function && function->kind == DR_NATIVE_SAVE_GPR && function->size == 76u);
     function = dr_native_symbol_at(&symbols, fx_helper(f->rest_fpr, 30));

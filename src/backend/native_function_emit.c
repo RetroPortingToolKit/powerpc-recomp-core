@@ -1142,7 +1142,7 @@ bool dr_emit_native_function(FILE* out, const DrNativeSymbols* symbols,
     if (emission->rel_action!=DR_NATIVE_REL_NO_TRANSITION)registers.gpr |= native_register(3);
     if (emission->timebase_wait)registers.gpr |= native_register(emission->wait_target_register);
     NativeRegisterFlow* flow=saving_thread ? NULL :
-        native_register_flow(symbols,function,instructions,count,emission);
+        native_register_flow(symbols,function,instructions,count,emission,points,point_count);
     if(!saving_thread && !flow) {
         free(points);
         free(leaders);
