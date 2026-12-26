@@ -365,6 +365,16 @@ if(CMAKE_SIZEOF_VOID_P EQUAL 8 AND NOT MSVC)
     endforeach()
 endif()
 
+# The floating-point helpers of that code, against exact arithmetic.
+add_executable(test_native_flat_fp tests/test_native_flat_fp.c src/backend/native_function_flat.c)
+if(MSVC)
+    target_compile_options(test_native_flat_fp PRIVATE /fp:strict)
+else()
+    target_compile_options(test_native_flat_fp PRIVATE -ffp-contract=off -fwrapv -fno-strict-aliasing)
+endif()
+target_link_libraries(test_native_flat_fp PRIVATE dr_cpu)
+add_test(NAME native_flat_fp COMMAND test_native_flat_fp)
+
 # Compile the consumer-supplied interpreter interface with the existing CPU
 # helpers, and exercise normal retirement, observed memory and guest traps.
 add_executable(test_interpreter_include tests/test_interpreter_include.c)

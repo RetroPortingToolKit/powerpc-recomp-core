@@ -163,8 +163,8 @@ static bool emit_float(FILE* out,const PPCInst* in,NativeAccess checked,const ch
     case PPC_OP_FCMPU: case PPC_OP_FCMPO: case PPC_OP_PS_CMPU0: case PPC_OP_PS_CMPO0:
     case PPC_OP_PS_CMPU1: case PPC_OP_PS_CMPO1: {
         const unsigned lane=in->op==PPC_OP_PS_CMPU1 || in->op==PPC_OP_PS_CMPO1;
-        fprintf(out,"    cr = dr_native_fp_cr(cr,%u,f[%u].lane[%u],f[%u].lane[%u]);\n",
-                in->crfD,in->rA,lane,in->rB,lane);
+        fprintf(out,"    cr = dr_native_fp_%s(cr,%u,f[%u].lane[%u],f[%u].lane[%u]);\n",
+                regs->flat ? "compare" : "cr",in->crfD,in->rA,lane,in->rB,lane);
         break;
     }
     case PPC_OP_MFFS:

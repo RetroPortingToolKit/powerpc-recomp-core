@@ -19,16 +19,26 @@
 #define DR_NATIVE_FPSCR_NI 0x00000004u
 #define DR_NATIVE_DEFAULT_NAN 0x7ff8000000000000ull
 
+/* native_function_flat.c: what compiled code rarely needs. */
+f64 dr_native_fp_round_frc(f64 value);
+f64 dr_native_fp_off_tie(f64 product, f64 addend, f64 sum);
+f64 dr_native_fp_fused(f64 a, f64 c, f64 addend, bool single);
+
 static inline f64 dr_native_quiet(f64 value) {
     return dr_native_float64(dr_native_float64_bits(value) | 0x0008000000000000ull);
 }
 
+/* One unordered compare. The isnan of some C libraries is a call or x87 code. */
+static inline bool dr_native_is_nan(f64 value) {
+    return value != value;
+}
+
 /* The first NaN operand, quieted; a new NaN is positive. */
 static inline f64 dr_native_fp_nan(f64 result, f64 a, f64 b) {
-    if (!DR_NATIVE_UNLIKELY(isnan(result)))
+    if (!DR_NATIVE_UNLIKELY(dr_native_is_nan(result)))
         return result;
-    return isnan(a) ? dr_native_quiet(a) : isnan(b) ? dr_native_quiet(b)
-                    : dr_native_float64(DR_NATIVE_DEFAULT_NAN);
+    return dr_native_is_nan(a) ? dr_native_quiet(a) : dr_native_is_nan(b) ? dr_native_quiet(b)
+                               : dr_native_float64(DR_NATIVE_DEFAULT_NAN);
 }
 
 static inline f64 dr_native_fp_single(f64 value, u32 fpscr) {
@@ -45,50 +55,42 @@ static inline f64 dr_native_fp_double(f64 value, u32 fpscr) {
 
 /* A single-precision multiply rounds frC to 25 significant bits. */
 static inline f64 dr_native_fp_frc(f64 value) {
-    const u64 bits = dr_native_float64_bits(value);
-    const u64 fraction = bits & 0x000fffffffffffffull;
-    if (!(fraction & 0x0000000007ffffffull) && !(bits & 0x0000000008000000ull))
-        return value;
-    u64 keep = 0xfffffffff8000000ull, round = 0x0000000008000000ull;
-    if (!(bits & 0x7ff0000000000000ull)) {
-        unsigned shift = 0;
-        for (u64 probe = fraction << 12; !(probe >> 63); probe <<= 1)
-            ++shift;
-        ++shift;
-        if (shift >= 28u)
-            return value;
-        keep = ~((1ull << (27u - shift)) - 1u);
-        round >>= shift;
-    }
-    return dr_native_float64((bits & keep) + (bits & round));
+    return dr_native_float64_bits(value) & 0x0fffffffull ? dr_native_fp_round_frc(value) : value;
 }
 
+/* a*c+b rounded once, whatever the host has for it.
+ *
+ * Single result, a and c singles, which is nearly every one: their product has
+ * at most 48 bits and is exact in a double. The sum s is the exact value x
+ * rounded to 53 bits, and rounding s again to 24 bits is rounding x once unless
+ * s is a point halfway between two singles that x is not on: such a point is a
+ * double itself, so rounding to 53 bits never carries x across it, only onto
+ * it. dr_native_fp_off_tie() then moves s one unit back to the side of x.
+ *
+ * All other operands take the general way out of line. */
 static inline f64 dr_native_fp_madd(f64 a, f64 c, f64 b, bool single, bool subtract, bool negate) {
     const f64 addend = subtract ? -b : b;
-    const f64 factor = single ? dr_native_fp_frc(c) : c;
-    f64 result = fma(a, factor, addend);
-    if (single) {
-        /* Round once: move a tie of the double result off the halfway point
-         * when the discarded part says so. */
-        u64 bits = dr_native_float64_bits(result);
-        if ((bits & 0x1fffffffull) == 0x10000000ull) {
-            const f64 a_prime = addend - result;
-            const f64 b_prime = result + a_prime;
-            const f64 error = fma(a, factor, a_prime) + (addend - b_prime);
-            if (error != 0.0) {
-                if ((error > 0.0) == (result > 0.0))
-                    ++bits;
-                else
-                    --bits;
-                result = dr_native_float64(bits);
-            }
-        }
+    f64 result;
+    if (single && !((dr_native_float64_bits(a) | dr_native_float64_bits(c)) & 0x1fffffffull)) {
+        const f64 product = a * c;
+        result = product + addend;
+        if (DR_NATIVE_UNLIKELY((dr_native_float64_bits(result) & 0x1fffffffull) == 0x10000000ull))
+            result = dr_native_fp_off_tie(product, addend, result);
         result = (f32)result;
+    } else {
+        result = dr_native_fp_fused(a, c, addend, single);
     }
-    if (DR_NATIVE_UNLIKELY(isnan(result)))
-        return isnan(a) ? dr_native_quiet(a) : isnan(b) ? dr_native_quiet(b)
-             : isnan(c) ? dr_native_quiet(c) : dr_native_float64(DR_NATIVE_DEFAULT_NAN);
+    if (DR_NATIVE_UNLIKELY(dr_native_is_nan(result)))
+        return dr_native_is_nan(a) ? dr_native_quiet(a) : dr_native_is_nan(b) ? dr_native_quiet(b)
+             : dr_native_is_nan(c) ? dr_native_quiet(c) : dr_native_float64(DR_NATIVE_DEFAULT_NAN);
     return negate ? -result : result;
+}
+
+/* dr_native_fp_cr with one compare for the unordered case. */
+static inline u32 dr_native_fp_compare(u32 cr, unsigned field, f64 a, f64 b) {
+    const unsigned shift = 28u - 4u * field;
+    const u32 flags = a < b ? 8u : a > b ? 4u : a == b ? 2u : 1u;
+    return (cr & ~(15u << shift)) | (flags << shift);
 }
 
 static inline f64 dr_native_fp_to_integer(f64 value, unsigned mode) {
@@ -104,7 +106,7 @@ static inline f64 dr_native_fp_to_integer(f64 value, unsigned mode) {
             whole += 1.0;
         break;
     }
-    if (isnan(value) || whole < -2147483648.0)
+    if (dr_native_is_nan(value) || whole < -2147483648.0)
         result = 0x80000000u;
     else if (whole >= 2147483648.0)
         result = 0x7fffffffu;

@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "backend/native_function_flat_abi.h"
+#include "backend/native_function_fp.h"
 
 enum { LINK_PAGES = 1 << 20, LINK_SLOTS = 1024 };
 
@@ -79,4 +80,53 @@ void dr_native_links_unbind_module(DrNativeLinks* links, const DrNativeModule* m
     const u32 bias = module->bias ? *module->bias : 0u;
     for (size_t i = 0; i < module->entry_count; ++i)
         dr_native_links_bind(links, module->entries[i].address + bias, NULL);
+}
+
+/* --- floating point, for native_function_flat_fp.h ------------------------ */
+
+/* To 25 significant bits, half away from zero, also for a subnormal double. */
+f64 dr_native_fp_round_frc(f64 value) {
+    const u64 bits = dr_native_float64_bits(value);
+    const u64 fraction = bits & 0x000fffffffffffffull;
+    u64 keep = 0xfffffffff8000000ull, round = 0x0000000008000000ull;
+    if (!(bits & 0x7ff0000000000000ull)) {
+        if (!fraction)
+            return value;
+        unsigned shift = 1;
+        for (u64 probe = fraction << 12; !(probe >> 63); probe <<= 1)
+            ++shift;
+        if (shift >= 28u)
+            return value;
+        keep = ~((1ull << (27u - shift)) - 1u);
+        round >>= shift;
+    }
+    return dr_native_float64((bits & keep) + (bits & round));
+}
+
+/* sum is product+addend rounded to a double that lies halfway between two
+ * singles. The discarded part, exact by Knuth's TwoSum, says to which side of
+ * it the exact sum lies. */
+f64 dr_native_fp_off_tie(f64 product, f64 addend, f64 sum) {
+    const f64 left = addend - sum;
+    const f64 right = sum + left;
+    const f64 error = (product + left) + (addend - right);
+    const u64 bits = dr_native_float64_bits(sum);
+    if (error == 0.0)
+        return sum;
+    return dr_native_float64((error > 0.0) == (sum > 0.0) ? bits + 1u : bits - 1u);
+}
+
+f64 dr_native_fp_fused(f64 a, f64 c, f64 addend, bool single) {
+    if (!single)
+        return fma(a, c, addend);
+    const f64 factor = dr_native_fp_round_frc(c);
+    f64 result = fma(a, factor, addend);
+    if ((dr_native_float64_bits(result) & 0x1fffffffull) == 0x10000000ull) {
+        const f64 left = addend - result;
+        const f64 right = result + left;
+        const f64 error = fma(a, factor, left) + (addend - right);
+        if (error != 0.0)
+            result = dr_native_float64(dr_native_float64_bits(result) + ((error > 0.0) == (result > 0.0) ? 1u : ~0ull));
+    }
+    return (f32)result;
 }
