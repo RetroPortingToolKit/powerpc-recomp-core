@@ -85,24 +85,7 @@ void dr_native_links_unbind_module(DrNativeLinks* links, const DrNativeModule* m
 
 /* --- floating point, for native_function_flat_fp.h ------------------------ */
 
-/* To 25 significant bits, half away from zero, also for a subnormal double. */
-f64 dr_native_fp_round_frc(f64 value) {
-    const u64 bits = dr_native_float64_bits(value);
-    const u64 fraction = bits & 0x000fffffffffffffull;
-    u64 keep = 0xfffffffff8000000ull, round = 0x0000000008000000ull;
-    if (!(bits & 0x7ff0000000000000ull)) {
-        if (!fraction)
-            return value;
-        unsigned shift = 1;
-        for (u64 probe = fraction << 12; !(probe >> 63); probe <<= 1)
-            ++shift;
-        if (shift >= 28u)
-            return value;
-        keep = ~((1ull << (27u - shift)) - 1u);
-        round >>= shift;
-    }
-    return dr_native_float64((bits & keep) + (bits & round));
-}
+f64 dr_native_fp_round_frc(f64 value) { return dr_fp_round_frc(value); }
 
 /* Every single result that rounding the double sum again might not give. */
 f64 dr_native_fp_settle(f64 a, f64 c, f64 addend, f64 sum) {
@@ -111,6 +94,16 @@ f64 dr_native_fp_settle(f64 a, f64 c, f64 addend, f64 sum) {
     return dr_fp_fused(a, c, addend, true);
 }
 
+f64 dr_native_fp_madd_nan(f64 a, f64 c, f64 b, f64 addend, bool negate) {
+    const f64 operands[] = {a, b, c};
+    for (unsigned i = 0; i < 3u; ++i)
+        if (operands[i] != operands[i])
+            return dr_native_float64(dr_native_float64_bits(operands[i]) | 0x0008000000000000ull);
+    if (isinf(addend) && isfinite(a) && isfinite(c)) /* a*c grew past a double */
+        return negate ? -addend : addend;
+    return dr_native_float64(0x7ff8000000000000ull);
+}
+
 f64 dr_native_fp_fused(f64 a, f64 c, f64 addend, bool single) {
-    return dr_fp_fused(a, single ? dr_native_fp_round_frc(c) : c, addend, single);
+    return dr_fp_fused(a, c, addend, single);
 }

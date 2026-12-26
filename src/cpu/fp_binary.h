@@ -125,6 +125,8 @@ DR_FP_PRIVATE f64 dr_fp_force_25_bit(f64 value) {
     u64 keep_mask = 0xFFFFFFFFF8000000ull;
     u64 round = 0x0000000008000000ull;
 
+    if ((bits & 0x7FF0000000000000ull) == 0x7FF0000000000000ull)
+        return value; /* a NaN stays one: the carry would run through its exponent */
     if ((bits & 0x7FF0000000000000ull) == 0 && fraction != 0) {
         unsigned shift = dr_fp_leading_zeroes_u64(fraction) - 11;
         if (shift < 28) {

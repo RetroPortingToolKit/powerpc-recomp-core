@@ -63,18 +63,23 @@ static u64 significand(f64 value, int* exponent) {
     return field ? fraction | 0x0010000000000000ull : fraction;
 }
 
-/* frC of a single-precision multiply, as the core defines it: 25 significant
- * bits, half away from zero. */
-static f64 reference_frc(f64 value) {
-    int exponent;
-    u64 m = significand(value, &exponent), top = 1ull << 52;
-    if (!isfinite(value) || !m)
-        return value;
+/* frC of a single-precision multiply: 25 significant bits, half away from zero. */
+static u64 factor_significand(f64 value, int* exponent) {
+    u64 m = significand(value, exponent), top = 1ull << 52;
+    if (!m)
+        return 0;
     while (!(m & top))
         top >>= 1;
     const u64 unit = top >> 24;
-    if (unit > 1u)
-        m = (m + unit / 2u) & ~(unit - 1u);
+    return unit > 1u ? (m + unit / 2u) & ~(unit - 1u) : m;
+}
+
+/* As a double, in which the largest ones become infinite. */
+static f64 reference_frc(f64 value) {
+    int exponent;
+    if (!isfinite(value) || value == 0.0)
+        return value;
+    const u64 m = factor_significand(value, &exponent);
     return copysign(ldexp((f64)m, exponent), value);
 }
 
@@ -114,21 +119,22 @@ static f64 reference_madd(f64 a, f64 c, f64 b, bool single, bool subtract, bool 
     for (unsigned i = 0; i < 3; ++i) /* NaNs in the order frA, frB, frC */
         if (isnan(operands[i]))
             return dr_native_float64(dr_native_float64_bits(operands[i]) | 0x0008000000000000ull);
-    const f64 factor = single ? reference_frc(c) : c, addend = subtract ? -b : b;
+    const f64 addend = subtract ? -b : b;
     f64 value;
-    if (!isfinite(a) || !isfinite(factor) || !isfinite(b)) {
-        value = isfinite(a) && isfinite(factor) ? addend : a * factor + addend;
+    if (!isfinite(a) || !isfinite(c) || !isfinite(b)) {
+        value = isfinite(a) && isfinite(c) ? addend : a * c + addend;
         if (isnan(value))
             return dr_native_float64(0x7ff8000000000000ull);
     } else {
         Wide product = {{0}}, other = {{0}};
         int ea, ec, eb;
-        const u64 ma = significand(a, &ea), mc = significand(factor, &ec), mb = significand(b, &eb);
+        const u64 ma = significand(a, &ea), mb = significand(b, &eb);
+        const u64 mc = single ? factor_significand(c, &ec) : significand(c, &ec);
         for (unsigned i = 0; i < 4; ++i)
             wide_add(&product, (u64)(u32)(ma >> (i & 1u) * 32u) * (u32)(mc >> (i >> 1) * 32u),
                      ea + ec + 32 * (int)((i & 1u) + (i >> 1)));
         wide_add(&other, mb, eb);
-        const bool negative = signbit(a) != signbit(factor), against = signbit(addend) != 0;
+        const bool negative = signbit(a) != signbit(c), against = signbit(addend) != 0;
         if (negative == against) {
             wide_add(&product, mb, eb);
             value = reference_round(&product, negative, single);
@@ -217,15 +223,43 @@ static void check(f64 a, f64 c, f64 b) {
                     shown(a), shown(c), shown(b), shown(result), shown(expected));
         if (negate || isnan(expected))
             continue;
-        /* Both ways of the host, whatever this one has. */
-        const f64 factor = single ? reference_frc(c) : c, addend = subtract ? -b : b;
-        if ((!same(dr_fp_fused_portable(a, factor, addend, single), expected) ||
-             !same(dr_fp_fused(a, factor, addend, single), expected)) && failures++ < 20u)
+        /* The two ways to compute it, bit for bit, whatever this host has. */
+        const f64 addend = subtract ? -b : b;
+        const f64 integers = dr_fp_fused_portable(a, c, addend, single), here = dr_fp_fused(a, c, addend, single);
+        if ((!same(integers, expected) || !same(here, expected)) && failures++ < 20u)
             fprintf(stderr, "fused %u a=%016llx c=%016llx b=%016llx: portable %016llx, here %016llx, not %016llx\n",
-                    single, shown(a), shown(factor), shown(addend), shown(dr_fp_fused_portable(a, factor, addend, single)),
-                    shown(dr_fp_fused(a, factor, addend, single)), shown(expected));
+                    single, shown(a), shown(c), shown(addend), shown(integers), shown(here), shown(expected));
         library_off += !single && !same(fma(a, c, addend), expected);
     }
+}
+
+/* What fp_fused.c says of operands that are not finite, written out. */
+static void check_table(void) {
+    const f64 huge = 0x1p1023, most = 0x1.fffffffffffffp1023, inf = HUGE_VAL, none = NAN;
+    const struct { f64 a, c, b, result; } rows[] = {
+        {huge, huge, -inf, -inf}, {huge, -huge, inf, inf}, {huge, huge, inf, inf}, {-huge, huge, -inf, -inf},
+        {most, most, -inf, -inf}, {1.0, most, -inf, -inf}, {0.0, most, -inf, -inf}, {0x1p200, 0x1p200, -inf, -inf},
+        {inf, 1.0, 1.0, inf}, {inf, -0x1p-1074, -most, -inf}, {1.0, inf, inf, inf}, {inf, inf, -most, inf},
+        {huge, huge, -most, inf}, {-huge, huge, most, -inf}, {huge, huge, 0.0, inf},
+        {inf, 1.0, -inf, none}, {-1.0, inf, inf, none}, {inf, inf, -inf, none},
+        {inf, 0.0, 1.0, none}, {0.0, -inf, inf, none}, {0.0, inf, 0.0, none},
+        {none, 1.0, inf, none}, {1.0, none, 1.0, none}, {huge, huge, none, none},
+    };
+    for (unsigned i = 0; i < COUNT(rows); ++i)
+        for (unsigned single = 0; single < 2u; ++single) {
+            const f64 a = rows[i].a, c = rows[i].c, b = rows[i].b, expected = rows[i].result;
+            const f64 results[] = {dr_fp_fused(a, c, b, single), dr_fp_fused_portable(a, c, b, single),
+                                   dr_native_fp_madd(a, c, b, single, false, false),
+                                   -dr_native_fp_madd(a, c, b, single, false, true)};
+            for (unsigned way = 0; way < COUNT(results); ++way)
+                if ((isnan(expected) ? !isnan(results[way]) : !same(results[way], expected)) && failures++ < 20u)
+                    fprintf(stderr, "row %u, single %u, way %u: %a\n", i, single, way, results[way]);
+        }
+    /* frC rounded up to 2^1024 is still a number. */
+    if ((dr_native_fp_madd(0x1p-1000, most, 0.0, true, false, false) != 0x1p24 ||
+         dr_native_fp_madd(0.0, most, 1.0, true, false, false) != 1.0 ||
+         dr_fp_fused_portable(0x1p-1000, -most, 0.0, true) != -0x1p24) && failures++ < 20u)
+        fputs("frC next to 2^1024\n", stderr);
 }
 
 static void check_others(f64 a, f64 b) {
@@ -237,13 +271,14 @@ static void check_others(f64 a, f64 b) {
                                                        : dr_native_float64(0x7ff8000000000000ull);
     if (!same(dr_native_fp_nan(sum, a, b), expected) && failures++ < 20u)
         fprintf(stderr, "NaN of %a + %a\n", a, b);
-    if (!isnan(a) && !same(dr_native_fp_frc(a), reference_frc(a)) && failures++ < 20u)
+    if (!same(dr_native_fp_frc(a), reference_frc(a)) && failures++ < 20u)
         fprintf(stderr, "frC %a: %a, not %a\n", a, dr_native_fp_frc(a), reference_frc(a));
 }
 
 int main(void) {
     enum { SIGNED = 2 * COUNT(edges) };
     f64 value[SIGNED];
+    check_table();
     for (unsigned i = 0; i < SIGNED; ++i)
         value[i] = dr_native_float64(edges[i / 2u] | (u64)(i & 1u) << 63);
     for (unsigned a = 0; a < SIGNED; ++a)
@@ -264,7 +299,12 @@ int main(void) {
         check_others(random_double(0), random_double(0));
         check_others(a, a);
     }
+    const bool hardware = dr_fp_fused_in_hardware();
+    dr_fp_fused_use_portable(true);
+    if (dr_fp_fused_in_hardware() || !same(dr_fp_fused(0x1p1023, 0x1p1023, -HUGE_VAL, false), -HUGE_VAL))
+        ++failures;
+    dr_fp_fused_use_portable(false);
     printf("%llu fused operations, in hardware here: %s; the library's fma is off for %llu doubles; %u failed\n",
-           cases, dr_fp_fused_in_hardware() ? "yes" : "no", library_off, failures);
+           cases, hardware ? "yes" : "no", library_off, failures);
     return failures != 0;
 }

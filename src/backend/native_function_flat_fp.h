@@ -12,7 +12,7 @@
 #if !defined(DR_NATIVE_GENERATED_ABI) || DR_NATIVE_GENERATED_ABI != DR_NATIVE_FLAT_ABI_VERSION
 #error "This code was generated for another version of the flat ABI. Generate it again."
 #endif
-#if defined(__FAST_MATH__)
+#if defined(__FAST_MATH__) || (defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__)
 #error "PPC floating point requires strict floating-point compilation"
 #endif
 
@@ -23,6 +23,7 @@
 f64 dr_native_fp_round_frc(f64 value);
 f64 dr_native_fp_settle(f64 a, f64 c, f64 addend, f64 sum);
 f64 dr_native_fp_fused(f64 a, f64 c, f64 addend, bool single);
+f64 dr_native_fp_madd_nan(f64 a, f64 c, f64 b, f64 addend, bool negate);
 
 static inline f64 dr_native_quiet(f64 value) {
     return dr_native_float64(dr_native_float64_bits(value) | 0x0008000000000000ull);
@@ -53,7 +54,8 @@ static inline f64 dr_native_fp_double(f64 value, u32 fpscr) {
     return value;
 }
 
-/* A single-precision multiply rounds frC to 25 significant bits. */
+/* A single-precision multiply rounds frC to 25 significant bits. fmuls takes one
+ * that rounds up to 2^1024 for infinite, the fused operations do not. */
 static inline f64 dr_native_fp_frc(f64 value) {
     return dr_native_float64_bits(value) & 0x0fffffffull ? dr_native_fp_round_frc(value) : value;
 }
@@ -68,7 +70,9 @@ static inline f64 dr_native_fp_frc(f64 value) {
  * it. Those sums, and all below the normal singles, where the halfway points
  * have fewer digits and the product may be too small for a double, are settled
  * from the exact sum out of line (cpu/fp_fused.c), like all other operands.
- * A product too small for a double cannot move any larger sum. */
+ * A product too small for a double cannot move any larger sum. One too large
+ * for a double is above every single, whatever finite number is added. With an
+ * infinite b of the other sign it makes a NaN, which is no result: then b is. */
 static inline f64 dr_native_fp_madd(f64 a, f64 c, f64 b, bool single, bool subtract, bool negate) {
     const f64 addend = subtract ? -b : b;
     f64 result;
@@ -82,8 +86,7 @@ static inline f64 dr_native_fp_madd(f64 a, f64 c, f64 b, bool single, bool subtr
         result = dr_native_fp_fused(a, c, addend, single);
     }
     if (DR_NATIVE_UNLIKELY(dr_native_is_nan(result)))
-        return dr_native_is_nan(a) ? dr_native_quiet(a) : dr_native_is_nan(b) ? dr_native_quiet(b)
-             : dr_native_is_nan(c) ? dr_native_quiet(c) : dr_native_float64(DR_NATIVE_DEFAULT_NAN);
+        return dr_native_fp_madd_nan(a, c, b, addend, negate);
     return negate ? -result : result;
 }
 

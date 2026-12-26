@@ -114,6 +114,17 @@ int main(void) {
     CHECK(vxvc_unordered == 0, "fcmpu should not signal on a quiet NaN");
     CHECK(vxvc_ordered != 0, "fcmpo should signal on a quiet NaN");
 
+    /* A double NaN in frC stays one when the others lose their low bits. */
+    static const u64 nans[] = {0x7ff0000000000001ull, 0x7fffffffffffffffull, 0xffffffffffffffffull, 0x7ff4000012345678ull};
+    for (u32 i = 0; i < sizeof(nans) / sizeof(*nans); ++i) {
+        cpu.fpscr = 0;
+        cpu.fpr[2] = 1.0;
+        memcpy(&cpu.fpr[3], &nans[i], sizeof(nans[i]));
+        ppc_fmuls(&cpu, 1, 2, 3);
+        CHECK(isnan(cpu.fpr[1]) && !signbit(cpu.fpr[1]) == !(nans[i] >> 63), "fmuls of NaN %u is %g", i, cpu.fpr[1]);
+    }
+
+    cpu.fpscr = 0;
     cpu.fpr[2] = 3.0;
     cpu.fpr[3] = 4.0;
     cpu.ps1[1] = poison;

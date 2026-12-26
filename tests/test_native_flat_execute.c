@@ -45,7 +45,7 @@ static bool exact_fma(CPUState* cpu, f64 a, f64 c, f64 b, bool single, bool subt
     if (!ppc_fma(cpu, a, c, b, single, subtract, negative, output))
         return false;
     if (!isnan(*output)) {
-        const f64 value = dr_fp_fused(a, single ? dr_native_fp_frc(c) : c, subtract ? -b : b, single);
+        const f64 value = dr_fp_fused(a, c, subtract ? -b : b, single);
         *output = negative ? -value : value;
     }
     return true;

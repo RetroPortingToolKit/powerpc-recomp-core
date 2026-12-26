@@ -88,15 +88,67 @@ static f64 assemble(u64 kept, int unit, bool negative, bool single) {
     return value_of(sign | (u64)(exponent + 1023) << 52 | (kept << (52 - top) & 0x000fffffffffffffull));
 }
 
+f64 dr_fp_round_frc(f64 value) {
+    const u64 bits = bits_of(value);
+    const u64 fraction = bits & 0x000fffffffffffffull;
+    u64 keep = 0xfffffffff8000000ull, round = 0x0000000008000000ull;
+    if (!finite(bits))
+        return value;
+    if (!(bits & 0x7ff0000000000000ull)) {
+        if (!fraction)
+            return value;
+        unsigned shift = 1;
+        for (u64 probe = fraction << 12; !(probe >> 63); probe <<= 1)
+            ++shift;
+        if (shift >= 28u)
+            return value;
+        keep = ~((1ull << (27u - shift)) - 1u);
+        round >>= shift;
+    }
+    return value_of((bits & keep) + (bits & round));
+}
+
+/* With an operand that is infinite or no number:
+ *
+ *   a, c           b              result
+ *   both finite    not finite     b, however large a*c is
+ *   one infinite,  finite         infinite, with the sign of a*c
+ *     none zero    infinite       that, or a new NaN if the signs differ
+ *   infinite, 0    any            a new NaN
+ *   a NaN          any            a NaN
+ *
+ * The host's a*c+b gives all but the first: nothing in them is rounded. */
+static bool without_rounding(f64 a, f64 c, f64 b, f64* result) {
+    if (finite(bits_of(a)) && finite(bits_of(c))) {
+        *result = b;
+        return !finite(bits_of(b));
+    }
+    *result = a * c + b;
+    return true;
+}
+
+/* frC next to 2^1024 rounds up to it, which a double cannot hold. Dolphin's
+ * notes on the console have it go on as that number. An infinite a is then as good as the finite product, which
+ * is far above every single. */
+static void round_factor(f64* a, f64* c) {
+    const f64 rounded = dr_fp_round_frc(*c);
+    if (finite(bits_of(rounded))) {
+        *c = rounded;
+    } else {
+        *c = copysign(0x1p1023, *c);
+        *a *= 2.0;
+    }
+}
+
 /* Both terms stand with their first bit at 124 or 125 of 128, the product with
  * 20 zeros behind it and the addend with 73. The smaller one shifts right to
  * the exponent of the other. Up to 20 places nothing falls out. Beyond, the
  * terms differ by more than 2^18, so the sum keeps its first bit at 123 or
  * above, far from the last place, where a one stands for all that fell out. */
-f64 dr_fp_fused_portable(f64 a, f64 c, f64 b, bool single) {
+static f64 in_integers(f64 a, f64 c, f64 b, bool single) {
     const u64 left = bits_of(a), right = bits_of(c), other = bits_of(b);
-    if (!finite(left) || !finite(right) || !finite(other) || a == 0.0 || c == 0.0) {
-        const f64 result = a * c + b; /* infinite, NaN, or b itself */
+    if (!finite(left) || a == 0.0 || c == 0.0) {
+        const f64 result = a * c + b; /* infinite, or b itself */
         return single ? (f64)(f32)result : result;
     }
     int ea, ec, exponent;
@@ -146,37 +198,56 @@ f64 dr_fp_fused_portable(f64 a, f64 c, f64 b, bool single) {
     return assemble(kept, unit, negative, single);
 }
 
+f64 dr_fp_fused_portable(f64 a, f64 c, f64 b, bool single) {
+    f64 result;
+    if (without_rounding(a, c, b, &result))
+        return result;
+    if (single)
+        round_factor(&a, &c);
+    return in_integers(a, c, b, single);
+}
+
+static bool only_integers;
+
+void dr_fp_fused_use_portable(bool only) { only_integers = only; }
+
 /* Fused hardware rounds the exact sum to a double once. That is the result for
  * a double. For a single it is rounded again, which is the same as rounding
  * once unless it lies halfway between two singles, where the exact sum may lie
  * beside it. Below the normal singles that place moves: all of them go the
  * portable way. */
-#if defined(__GNUC__) || defined(__clang__)
-static inline bool settled(f64 value) {
-    const u64 bits = bits_of(value);
-    return (bits & 0x1fffffffull) != 0x10000000ull && (bits >> 52 & 0x7ffu) >= 897u;
-}
-#endif
-
 #if (defined(__GNUC__) || defined(__clang__)) && defined(__FP_FAST_FMA)
-bool dr_fp_fused_in_hardware(void) { return true; }
-
-f64 dr_fp_fused(f64 a, f64 c, f64 b, bool single) {
-    const f64 result = __builtin_fma(a, c, b);
-    return !single ? result : settled(result) ? (f64)(f32)result : dr_fp_fused_portable(a, c, b, true);
-}
+#define FUSED_HARDWARE 1
+static inline bool has_hardware(void) { return true; }
+static inline f64 fused_hardware(f64 a, f64 c, f64 b) { return __builtin_fma(a, c, b); }
 #elif defined(__GNUC__) && defined(__x86_64__) && !defined(_MSC_VER)
-bool dr_fp_fused_in_hardware(void) { return __builtin_cpu_supports("fma") != 0; }
-
+#define FUSED_HARDWARE 1
+static inline bool has_hardware(void) { return __builtin_cpu_supports("fma") != 0; }
 __attribute__((target("fma"))) static f64 fused_hardware(f64 a, f64 c, f64 b) {
     return __builtin_fma(a, c, b);
 }
+#endif
 
+#ifdef FUSED_HARDWARE
+bool dr_fp_fused_in_hardware(void) { return has_hardware() && !only_integers; }
+
+/* Only the arithmetic differs from the portable way: what comes before it is
+ * the same code. */
 f64 dr_fp_fused(f64 a, f64 c, f64 b, bool single) {
-    if (!__builtin_cpu_supports("fma"))
+    f64 result;
+    if (!dr_fp_fused_in_hardware())
         return dr_fp_fused_portable(a, c, b, single);
-    const f64 result = fused_hardware(a, c, b);
-    return !single ? result : settled(result) ? (f64)(f32)result : dr_fp_fused_portable(a, c, b, true);
+    if (without_rounding(a, c, b, &result))
+        return result;
+    if (single)
+        round_factor(&a, &c);
+    result = fused_hardware(a, c, b);
+    if (!single)
+        return result;
+    const u64 bits = bits_of(result);
+    if ((bits & 0x1fffffffull) == 0x10000000ull || (bits >> 52 & 0x7ffu) < 897u)
+        return in_integers(a, c, b, true);
+    return (f64)(f32)result;
 }
 #else
 bool dr_fp_fused_in_hardware(void) { return false; }

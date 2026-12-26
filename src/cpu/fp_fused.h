@@ -11,11 +11,18 @@
  * product, which is a unit off for many doubles.
  *
  * A NaN result is whatever the host makes of the operands; callers choose the
- * PowerPC one. frC of a single operation comes in rounded to 25 bits. */
+ * PowerPC one. frC of a single operation is rounded to 25 bits here. */
 f64 dr_fp_fused(f64 a, f64 c, f64 b, bool single);
 
 /* What dr_fp_fused does without fused hardware. */
 f64 dr_fp_fused_portable(f64 a, f64 c, f64 b, bool single);
+
+/* Has dr_fp_fused go that way too, to compare the two. */
+void dr_fp_fused_use_portable(bool only);
+
+/* frC of a single-precision multiply: 25 significant bits, half away from zero,
+ * also for a subnormal double. NaNs stay as they are. */
+f64 dr_fp_round_frc(f64 value);
 
 /* Whether dr_fp_fused uses fused hardware here. */
 bool dr_fp_fused_in_hardware(void);
