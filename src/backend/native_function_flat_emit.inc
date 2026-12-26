@@ -275,8 +275,8 @@ static bool emit_flat_float_math(FILE* out, const PPCInst* in) {
     if (sign) {
         if (in->op == PPC_OP_PS_ADD || in->op == PPC_OP_PS_SUB || in->op == PPC_OP_PS_DIV)
             fprintf(out, "    f[%u] = (DrNativeFloat){{"
-                         "(f32)dr_native_fp_nan(f[%u].lane[0] %c f[%u].lane[0],f[%u].lane[0],f[%u].lane[0]),"
-                         "(f32)dr_native_fp_nan(f[%u].lane[1] %c f[%u].lane[1],f[%u].lane[1],f[%u].lane[1])}};\n",
+                         "dr_native_fp_single(dr_native_fp_nan(f[%u].lane[0] %c f[%u].lane[0],f[%u].lane[0],f[%u].lane[0]),fpscr),"
+                         "dr_native_fp_single(dr_native_fp_nan(f[%u].lane[1] %c f[%u].lane[1],f[%u].lane[1],f[%u].lane[1]),fpscr)}};\n",
                     d, a, sign, b, a, b, a, sign, b, a, b);
         else {
             const bool single = fp_single(in->op);
@@ -301,8 +301,8 @@ static bool emit_flat_float_math(FILE* out, const PPCInst* in) {
     case PPC_OP_PS_MUL: case PPC_OP_PS_MULS0: case PPC_OP_PS_MULS1: {
         const unsigned first = in->op == PPC_OP_PS_MULS1, second = in->op != PPC_OP_PS_MULS0;
         fprintf(out, "    f[%u] = (DrNativeFloat){{"
-                     "(f32)dr_native_fp_nan(f[%u].lane[0] * dr_native_fp_frc(f[%u].lane[%u]),f[%u].lane[0],f[%u].lane[%u]),"
-                     "(f32)dr_native_fp_nan(f[%u].lane[1] * dr_native_fp_frc(f[%u].lane[%u]),f[%u].lane[1],f[%u].lane[%u])}};\n",
+                     "dr_native_fp_single(dr_native_fp_nan(f[%u].lane[0] * dr_native_fp_frc(f[%u].lane[%u]),f[%u].lane[0],f[%u].lane[%u]),fpscr),"
+                     "dr_native_fp_single(dr_native_fp_nan(f[%u].lane[1] * dr_native_fp_frc(f[%u].lane[%u]),f[%u].lane[1],f[%u].lane[%u]),fpscr)}};\n",
                 d, a, c, first, a, c, first, a, c, second, a, c, second);
         return true;
     }
@@ -319,11 +319,11 @@ static bool emit_flat_float_math(FILE* out, const PPCInst* in) {
         if (pair) {
             const unsigned first = in->op == PPC_OP_PS_MADDS1, second = in->op != PPC_OP_PS_MADDS0;
             fprintf(out, "    f[%u] = (DrNativeFloat){{"
-                         "dr_native_fp_madd(f[%u].lane[0],f[%u].lane[%u],f[%u].lane[0],true,%u,%u),"
-                         "dr_native_fp_madd(f[%u].lane[1],f[%u].lane[%u],f[%u].lane[1],true,%u,%u)}};\n",
+                         "dr_native_fp_madd(f[%u].lane[0],f[%u].lane[%u],f[%u].lane[0],true,%u,%u,fpscr),"
+                         "dr_native_fp_madd(f[%u].lane[1],f[%u].lane[%u],f[%u].lane[1],true,%u,%u,fpscr)}};\n",
                     d, a, c, first, b, subtract, negate, a, c, second, b, subtract, negate);
         } else {
-            fprintf(out, "    f[%u].lane[0] = dr_native_fp_madd(f[%u].lane[0],f[%u].lane[0],f[%u].lane[0],%s,%u,%u);\n",
+            fprintf(out, "    f[%u].lane[0] = dr_native_fp_madd(f[%u].lane[0],f[%u].lane[0],f[%u].lane[0],%s,%u,%u,fpscr);\n",
                     d, a, c, b, single ? "true" : "false", subtract, negate);
             if (single)
                 fprintf(out, "    f[%u].lane[1] = f[%u].lane[0];\n", d, d);
@@ -352,7 +352,7 @@ static bool emit_flat_float_math(FILE* out, const PPCInst* in) {
     case PPC_OP_PS_SUM0: case PPC_OP_PS_SUM1: {
         const unsigned lane = in->op == PPC_OP_PS_SUM1;
         char sum[160], kept[32];
-        snprintf(sum, sizeof(sum), "(f32)dr_native_fp_nan(f[%u].lane[0] + f[%u].lane[1],f[%u].lane[0],f[%u].lane[1])",
+        snprintf(sum, sizeof(sum), "dr_native_fp_single(dr_native_fp_nan(f[%u].lane[0] + f[%u].lane[1],f[%u].lane[0],f[%u].lane[1]),fpscr)",
                  a, b, a, b);
         snprintf(kept, sizeof(kept), "f[%u].lane[%u]", c, 1u - lane);
         fprintf(out, "    f[%u] = (DrNativeFloat){{%s,%s}};\n", d, lane ? kept : sum, lane ? sum : kept);

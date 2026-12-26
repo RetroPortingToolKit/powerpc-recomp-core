@@ -1072,7 +1072,7 @@ bool ppc_fma(CPUState* cpu, f64 a, f64 c, f64 b, bool single,
     f64 result;
 
 #if defined(DR_CPU_EXACT_FUSED) && DR_CPU_EXACT_FUSED
-    result = dr_fp_fused(a, c, addend, single);
+    result = dr_fp_fused(a, c, addend, single, (cpu->fpscr & DR_FP_FPSCR_NI) != 0);
 #else
     if (!single) {
         result = fma(a, c, addend);

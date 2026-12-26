@@ -21,8 +21,8 @@
 
 /* native_function_flat.c: what compiled code rarely needs. */
 f64 dr_native_fp_round_frc(f64 value);
-f64 dr_native_fp_settle(f64 a, f64 c, f64 addend, f64 sum);
-f64 dr_native_fp_fused(f64 a, f64 c, f64 addend, bool single);
+f64 dr_native_fp_settle(f64 a, f64 c, f64 addend, f64 sum, u32 fpscr);
+f64 dr_native_fp_fused(f64 a, f64 c, f64 addend, bool single, u32 fpscr);
 f64 dr_native_fp_madd_nan(f64 a, f64 c, f64 b, f64 addend, bool negate);
 
 static inline f64 dr_native_quiet(f64 value) {
@@ -60,30 +60,31 @@ static inline f64 dr_native_fp_frc(f64 value) {
     return dr_native_float64_bits(value) & 0x0fffffffull ? dr_native_fp_round_frc(value) : value;
 }
 
-/* a*c+b rounded once, the same on every host.
+/* a*c+b rounded once, the same on every host. With NI a result below the normal
+ * numbers is zero, as for the other operations.
  *
  * Single result, a and c singles, which is nearly every one: their product has
  * at most 48 bits and is exact in a double. The sum s is the exact value x
  * rounded to 53 bits, and rounding s again to 24 bits is rounding x once unless
  * s is a point halfway between two singles that x is not on: such a point is a
  * double itself, so rounding to 53 bits never carries x across it, only onto
- * it. Those sums, and all below the normal singles, where the halfway points
- * have fewer digits and the product may be too small for a double, are settled
+ * it. Those sums, and all up to the smallest normal single, where the halfway
+ * points have fewer digits and the product may be too small for a double, are settled
  * from the exact sum out of line (cpu/fp_fused.c), like all other operands.
  * A product too small for a double cannot move any larger sum. One too large
  * for a double is above every single, whatever finite number is added. With an
  * infinite b of the other sign it makes a NaN, which is no result: then b is. */
-static inline f64 dr_native_fp_madd(f64 a, f64 c, f64 b, bool single, bool subtract, bool negate) {
+static inline f64 dr_native_fp_madd(f64 a, f64 c, f64 b, bool single, bool subtract, bool negate, u32 fpscr) {
     const f64 addend = subtract ? -b : b;
     f64 result;
     if (single && !((dr_native_float64_bits(a) | dr_native_float64_bits(c)) & 0x1fffffffull)) {
         result = a * c + addend;
         const u64 bits = dr_native_float64_bits(result);
-        if (DR_NATIVE_UNLIKELY((bits & 0x1fffffffull) == 0x10000000ull || (bits >> 52 & 0x7ffu) < 897u))
-            result = dr_native_fp_settle(a, c, addend, result);
+        if (DR_NATIVE_UNLIKELY((bits & 0x1fffffffull) == 0x10000000ull || (bits & 0x7fffffffffffffffull) <= 0x3810000000000000ull))
+            result = dr_native_fp_settle(a, c, addend, result, fpscr);
         result = (f32)result;
     } else {
-        result = dr_native_fp_fused(a, c, addend, single);
+        result = dr_native_fp_fused(a, c, addend, single, fpscr);
     }
     if (DR_NATIVE_UNLIKELY(dr_native_is_nan(result)))
         return dr_native_fp_madd_nan(a, c, b, addend, negate);

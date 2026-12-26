@@ -7,6 +7,9 @@
  * The consumer supplies observed memory access, cache invalidation, dcbz and
  * FP-unavailable adapters. This file owns instruction semantics only; miss
  * accounting, capture, dispatch and device scheduling remain with the caller.
+ * With DR_INTERPRETER_EXACT_FLOAT the double and the paired operations are those
+ * of ppc_fadd and ppc_fadds and their like, in each lane: NaN operands, 25 bits
+ * of frC and the non-IEEE mode as in the scalar single operations.
  */
 #ifndef POWERPC_RECOMP_INTERPRETER_INC
 #define POWERPC_RECOMP_INTERPRETER_INC
@@ -581,10 +584,63 @@ static int execute_integer(CPUState* cpu, const PPCInst* in) {
     return 1;
 }
 
+#ifdef DR_INTERPRETER_EXACT_FLOAT
+static f64 exact_lane(CPUState* cpu, void (*scalar)(CPUState*, u8, u8, u8), f64 a, f64 b) {
+    const f64 held[4] = {cpu->fpr[0], cpu->ps1[0], cpu->fpr[1], cpu->ps1[1]};
+    cpu->fpr[0] = a;
+    cpu->fpr[1] = b;
+    scalar(cpu, 0, 0, 1);
+    const f64 result = cpu->fpr[0];
+    cpu->fpr[0] = held[0];
+    cpu->ps1[0] = held[1];
+    cpu->fpr[1] = held[2];
+    cpu->ps1[1] = held[3];
+    return result;
+}
+
+static int execute_exact_float(CPUState* cpu, const PPCInst* in) {
+    void (*scalar)(CPUState*, u8, u8, u8) = ppc_fadds;
+    const f64 *left = cpu->fpr, *right = cpu->ps1;
+    f64 x, y;
+    switch (in->op) {
+    case PPC_OP_FADD: ppc_fadd(cpu, in->rD, in->rA, in->rB); return 1;
+    case PPC_OP_FSUB: ppc_fsub(cpu, in->rD, in->rA, in->rB); return 1;
+    case PPC_OP_FMUL: ppc_fmul(cpu, in->rD, in->rA, in->rC); return 1;
+    case PPC_OP_FDIV: ppc_fdiv(cpu, in->rD, in->rA, in->rB); return 1;
+    case PPC_OP_PS_SUM0: case PPC_OP_PS_SUM1:
+        x = exact_lane(cpu, scalar, left[in->rA], right[in->rB]);
+        y = in->op == PPC_OP_PS_SUM0 ? right[in->rC] : left[in->rC];
+        cpu->fpr[in->rD] = in->op == PPC_OP_PS_SUM0 ? x : y;
+        cpu->ps1[in->rD] = in->op == PPC_OP_PS_SUM0 ? y : x;
+        return 1;
+    case PPC_OP_PS_MUL: case PPC_OP_PS_MULS0: case PPC_OP_PS_MULS1:
+        x = in->op == PPC_OP_PS_MULS1 ? right[in->rC] : left[in->rC];
+        y = in->op == PPC_OP_PS_MULS0 ? left[in->rC] : right[in->rC];
+        x = exact_lane(cpu, ppc_fmuls, left[in->rA], x);
+        y = exact_lane(cpu, ppc_fmuls, right[in->rA], y);
+        break;
+    case PPC_OP_PS_ADD: case PPC_OP_PS_SUB: case PPC_OP_PS_DIV:
+        scalar = in->op == PPC_OP_PS_ADD ? ppc_fadds : in->op == PPC_OP_PS_SUB ? ppc_fsubs : ppc_fdivs;
+        x = exact_lane(cpu, scalar, left[in->rA], left[in->rB]);
+        y = exact_lane(cpu, scalar, right[in->rA], right[in->rB]);
+        break;
+    default:
+        return 0;
+    }
+    cpu->fpr[in->rD] = x;
+    cpu->ps1[in->rD] = y;
+    return 1;
+}
+#endif
+
 static int execute_float(CPUState* cpu, const PPCInst* in) {
     f64 a, b, c, x, y;
     u64 converted;
     u32 ea;
+#ifdef DR_INTERPRETER_EXACT_FLOAT
+    if (execute_exact_float(cpu, in))
+        return 1;
+#endif
     switch (in->op) {
     case PPC_OP_LFS: load_float(cpu, in, 1, 0, 0); break;
     case PPC_OP_LFSU: load_float(cpu, in, 1, 0, 1); break;

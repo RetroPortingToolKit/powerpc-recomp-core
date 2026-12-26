@@ -45,12 +45,13 @@ static bool exact_fma(CPUState* cpu, f64 a, f64 c, f64 b, bool single, bool subt
     if (!ppc_fma(cpu, a, c, b, single, subtract, negative, output))
         return false;
     if (!isnan(*output)) {
-        const f64 value = dr_fp_fused(a, c, subtract ? -b : b, single);
+        const f64 value = dr_fp_fused(a, c, subtract ? -b : b, single, (cpu->fpscr & DR_NATIVE_FPSCR_NI) != 0);
         *output = negative ? -value : value;
     }
     return true;
 }
 #define ppc_fma exact_fma
+#define DR_INTERPRETER_EXACT_FLOAT
 #include <powerpc/interpreter.inc>
 #undef ppc_fma
 #include "rpx_fixture.h"
@@ -906,12 +907,23 @@ static f64 random_float(bool single) {
     return single ? (f64)(f32)value : value;
 }
 
+static void scalar_lanes(CPUState* s, void (*scalar)(CPUState*, u8, u8, u8), u8 d, f64 a0, f64 b0, f64 a1, f64 b1) {
+    CPUState lane = *s;
+    lane.fpr[1] = a0;
+    lane.fpr[2] = b0;
+    scalar(&lane, 3, 1, 2);
+    s->fpr[d] = lane.fpr[3];
+    lane.fpr[1] = a1;
+    lane.fpr[2] = b1;
+    scalar(&lane, 3, 1, 2);
+    s->ps1[d] = lane.fpr[3];
+}
+
 /* Expected state: the fixed-point results of integer_reference.h, the exact
  * helpers for the operations that the interpreter rounds more loosely, and
  * the interpreter for the rest. */
 static bool reference(CPUState* s, const PPCInst* in) {
     const u8 d = in->rD, a = in->rA, b = in->rB, c = in->rC;
-    CPUState lane;
     if (integer_reference(s, in))
         return true;
     switch (in->op) {
@@ -919,25 +931,17 @@ static bool reference(CPUState* s, const PPCInst* in) {
     case PPC_OP_FSUB: ppc_fsub(s, d, a, b); break;
     case PPC_OP_FMUL: ppc_fmul(s, d, a, c); break;
     case PPC_OP_FDIV: ppc_fdiv(s, d, a, b); break;
-    case PPC_OP_PS_ADD: ppc_ps_add_op(s, d, a, b); break;
-    case PPC_OP_PS_SUB: ppc_ps_sub_op(s, d, a, b); break;
-    case PPC_OP_PS_MUL: ppc_ps_mul_op(s, d, a, c); break;
-    case PPC_OP_PS_DIV: ppc_ps_div_op(s, d, a, b); break;
-    case PPC_OP_PS_MULS0: case PPC_OP_PS_MULS1:
-        lane = *s;
-        lane.fpr[31] = lane.ps1[31] = in->op == PPC_OP_PS_MULS0 ? s->fpr[c] : s->ps1[c];
-        ppc_ps_mul_op(&lane, d, a, 31);
-        s->fpr[d] = lane.fpr[d];
-        s->ps1[d] = lane.ps1[d];
-        break;
+    /* Each lane of a pair is the scalar operation. */
+    case PPC_OP_PS_ADD: scalar_lanes(s, ppc_fadds, d, s->fpr[a], s->fpr[b], s->ps1[a], s->ps1[b]); break;
+    case PPC_OP_PS_SUB: scalar_lanes(s, ppc_fsubs, d, s->fpr[a], s->fpr[b], s->ps1[a], s->ps1[b]); break;
+    case PPC_OP_PS_DIV: scalar_lanes(s, ppc_fdivs, d, s->fpr[a], s->fpr[b], s->ps1[a], s->ps1[b]); break;
+    case PPC_OP_PS_MUL: scalar_lanes(s, ppc_fmuls, d, s->fpr[a], s->fpr[c], s->ps1[a], s->ps1[c]); break;
+    case PPC_OP_PS_MULS0: scalar_lanes(s, ppc_fmuls, d, s->fpr[a], s->fpr[c], s->ps1[a], s->fpr[c]); break;
+    case PPC_OP_PS_MULS1: scalar_lanes(s, ppc_fmuls, d, s->fpr[a], s->ps1[c], s->ps1[a], s->ps1[c]); break;
     case PPC_OP_PS_SUM0: case PPC_OP_PS_SUM1: {
-        lane = *s;
-        lane.fpr[30] = lane.ps1[30] = s->fpr[a];
-        lane.fpr[31] = lane.ps1[31] = s->ps1[b];
-        ppc_ps_add_op(&lane, 29, 30, 31);
         const f64 kept = in->op == PPC_OP_PS_SUM0 ? s->ps1[c] : s->fpr[c];
-        s->fpr[d] = in->op == PPC_OP_PS_SUM0 ? lane.fpr[29] : kept;
-        s->ps1[d] = in->op == PPC_OP_PS_SUM0 ? kept : lane.fpr[29];
+        scalar_lanes(s, ppc_fadds, d, s->fpr[a], s->ps1[b], s->fpr[a], s->ps1[b]);
+        *(in->op == PPC_OP_PS_SUM0 ? &s->ps1[d] : &s->fpr[d]) = kept;
         break;
     }
     default:
@@ -1006,6 +1010,16 @@ static int compare_case(u32 index, unsigned* left, unsigned long long* compared)
         memcpy(expected_memory, guest(SCRATCH, 256), 256);
         memcpy(guest(SCRATCH, 256), before, 256);
         const CPUState initial = cpu.state;
+        if (in.op >= PPC_OP_FADDS && in.op <= PPC_OP_PS_SEL) {
+            /* What the interpreter makes of the instruction, bit for bit. */
+            CPUState interpreted_state = cpu.state;
+            if (!dr_ppc_interpret_decoded(&interpreted_state, &in) ||
+                memcmp(interpreted_state.fpr, expected.fpr, sizeof(expected.fpr)) ||
+                memcmp(interpreted_state.ps1, expected.ps1, sizeof(expected.ps1))) {
+                fprintf(stderr, "case %u (%08X): the interpreter differs from the reference\n", index, fx.cases[index]);
+                return 1;
+            }
+        }
         if (integer) {
             CPUState interpreted_state = cpu.state;
             if (!dr_ppc_interpret_decoded(&interpreted_state, &in) || !integer_same(&interpreted_state, &expected)) {

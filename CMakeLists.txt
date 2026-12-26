@@ -73,7 +73,8 @@ else()
 endif()
 
 # Whether ppc_fma, and with it the interpreter, rounds fused operations exactly
-# instead of trusting the library's fma. Code of function-native-rpx always does.
+# instead of trusting the library's fma, and to zero in the non-IEEE mode. Code of
+# function-native-rpx always does.
 option(DOLRECOMP_EXACT_FUSED "Round the fused operations of the interpreter exactly" OFF)
 add_library(dr_cpu STATIC src/cpu/cpu.c src/cpu/fp_fused.c)
 if(DOLRECOMP_EXACT_FUSED)

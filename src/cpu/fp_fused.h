@@ -11,11 +11,18 @@
  * product, which is a unit off for many doubles.
  *
  * A NaN result is whatever the host makes of the operands; callers choose the
- * PowerPC one. frC of a single operation is rounded to 25 bits here. */
-f64 dr_fp_fused(f64 a, f64 c, f64 b, bool single);
+ * PowerPC one. frC of a single operation is rounded to 25 bits here.
+ *
+ * `flush` is the non-IEEE mode, FPSCR[NI]: a result whose exact value is below
+ * the normal numbers of the format is a zero with its sign (750CL user's
+ * manual, table 2-25). Table 2-24 there has denormalized operands count as
+ * zero as well. None of the operations here do that: a single below 2^-126 is
+ * a normal number once lfs has made it a double, and Dolphin, whose notes come
+ * from tests on consoles, flushes results alone. Open until it is measured. */
+f64 dr_fp_fused(f64 a, f64 c, f64 b, bool single, bool flush);
 
 /* What dr_fp_fused does without fused hardware. */
-f64 dr_fp_fused_portable(f64 a, f64 c, f64 b, bool single);
+f64 dr_fp_fused_portable(f64 a, f64 c, f64 b, bool single, bool flush);
 
 /* Has dr_fp_fused go that way too, to compare the two. */
 void dr_fp_fused_use_portable(bool only);

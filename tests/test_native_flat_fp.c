@@ -83,12 +83,14 @@ static f64 reference_frc(f64 value) {
     return copysign(ldexp((f64)m, exponent), value);
 }
 
-static f64 reference_round(const Wide* x, bool negative, bool single) {
+static f64 reference_round(const Wide* x, bool negative, bool single, bool flush) {
     int top = WIDE_WORDS * 64 - 1;
     while (top >= 0 && !x->word[top / 64])
         top -= 64;
     while (top >= 0 && !wide_bit(x, top))
         --top;
+    if (flush && top - WIDE_ZERO < (single ? -126 : -1022))
+        return negative ? -0.0 : 0.0;
     const int digits = single ? 24 : 53, last = single ? -149 : -1074;
     int unit = top - WIDE_ZERO - (digits - 1);
     if (unit < last)
@@ -114,7 +116,7 @@ static f64 reference_round(const Wide* x, bool negative, bool single) {
     return negative ? -value : value;
 }
 
-static f64 reference_madd(f64 a, f64 c, f64 b, bool single, bool subtract, bool negate) {
+static f64 reference_madd(f64 a, f64 c, f64 b, bool single, bool subtract, bool flush) {
     const f64 operands[] = {a, b, c};
     for (unsigned i = 0; i < 3; ++i) /* NaNs in the order frA, frB, frC */
         if (isnan(operands[i]))
@@ -137,15 +139,15 @@ static f64 reference_madd(f64 a, f64 c, f64 b, bool single, bool subtract, bool 
         const bool negative = signbit(a) != signbit(c), against = signbit(addend) != 0;
         if (negative == against) {
             wide_add(&product, mb, eb);
-            value = reference_round(&product, negative, single);
+            value = reference_round(&product, negative, single, flush);
         } else {
             const int order = wide_compare(&product, &other);
             Wide* larger = order < 0 ? &other : &product;
             wide_subtract(larger, order < 0 ? &product : &other);
-            value = order ? reference_round(larger, order < 0 ? against : negative, single) : 0.0;
+            value = order ? reference_round(larger, order < 0 ? against : negative, single, flush) : 0.0;
         }
     }
-    return negate ? -value : value;
+    return value;
 }
 
 /* --- the cases ------------------------------------------------------------ */
@@ -213,23 +215,24 @@ static unsigned long long shown(f64 value) { return dr_native_float64_bits(value
 
 static void check(f64 a, f64 c, f64 b) {
     for (unsigned form = 0; form < 8u; ++form) {
-        const bool single = form & 1u, subtract = form & 2u, negate = form & 4u;
-        const f64 expected = reference_madd(a, c, b, single, subtract, negate);
-        const f64 result = dr_native_fp_madd(a, c, b, single, subtract, negate);
+        const bool single = form & 1u, subtract = form & 2u, flush = form & 4u, negate = next_random() >> 63;
+        const f64 exact = reference_madd(a, c, b, single, subtract, flush);
+        const f64 expected = negate && !isnan(exact) ? -exact : exact;
+        const f64 result = dr_native_fp_madd(a, c, b, single, subtract, negate, flush ? DR_NATIVE_FPSCR_NI : 0u);
         ++cases;
         if (!same(result, expected) && failures++ < 20u)
-            fprintf(stderr, "%s%s%s a=%016llx c=%016llx b=%016llx: %016llx, not %016llx\n",
-                    negate ? "fn" : "f", subtract ? "msub" : "madd", single ? "s" : "",
+            fprintf(stderr, "%s%s%s NI %u a=%016llx c=%016llx b=%016llx: %016llx, not %016llx\n",
+                    negate ? "fn" : "f", subtract ? "msub" : "madd", single ? "s" : "", flush,
                     shown(a), shown(c), shown(b), shown(result), shown(expected));
-        if (negate || isnan(expected))
-            continue;
-        /* The two ways to compute it, bit for bit, whatever this host has. */
+        /* The two ways to compute it, bit for bit, whatever this host has. A NaN
+         * is chosen by the caller. */
         const f64 addend = subtract ? -b : b;
-        const f64 integers = dr_fp_fused_portable(a, c, addend, single), here = dr_fp_fused(a, c, addend, single);
-        if ((!same(integers, expected) || !same(here, expected)) && failures++ < 20u)
-            fprintf(stderr, "fused %u a=%016llx c=%016llx b=%016llx: portable %016llx, here %016llx, not %016llx\n",
-                    single, shown(a), shown(c), shown(addend), shown(integers), shown(here), shown(expected));
-        library_off += !single && !same(fma(a, c, addend), expected);
+        const f64 integers = dr_fp_fused_portable(a, c, addend, single, flush), here = dr_fp_fused(a, c, addend, single, flush);
+        const bool right = isnan(exact) ? isnan(integers) && isnan(here) : same(integers, exact) && same(here, exact);
+        if (!right && failures++ < 20u)
+            fprintf(stderr, "fused %u NI %u a=%016llx c=%016llx b=%016llx: portable %016llx, here %016llx, not %016llx\n",
+                    single, flush, shown(a), shown(c), shown(addend), shown(integers), shown(here), shown(exact));
+        library_off += !single && !flush && !isnan(exact) && !same(fma(a, c, addend), exact);
     }
 }
 
@@ -248,18 +251,32 @@ static void check_table(void) {
     for (unsigned i = 0; i < COUNT(rows); ++i)
         for (unsigned single = 0; single < 2u; ++single) {
             const f64 a = rows[i].a, c = rows[i].c, b = rows[i].b, expected = rows[i].result;
-            const f64 results[] = {dr_fp_fused(a, c, b, single), dr_fp_fused_portable(a, c, b, single),
-                                   dr_native_fp_madd(a, c, b, single, false, false),
-                                   -dr_native_fp_madd(a, c, b, single, false, true)};
+            const f64 results[] = {dr_fp_fused(a, c, b, single, i & 1u), dr_fp_fused_portable(a, c, b, single, i & 1u),
+                                   dr_native_fp_madd(a, c, b, single, false, false, 0),
+                                   -dr_native_fp_madd(a, c, b, single, false, true, 0)};
             for (unsigned way = 0; way < COUNT(results); ++way)
                 if ((isnan(expected) ? !isnan(results[way]) : !same(results[way], expected)) && failures++ < 20u)
                     fprintf(stderr, "row %u, single %u, way %u: %a\n", i, single, way, results[way]);
         }
     /* frC rounded up to 2^1024 is still a number. */
-    if ((dr_native_fp_madd(0x1p-1000, most, 0.0, true, false, false) != 0x1p24 ||
-         dr_native_fp_madd(0.0, most, 1.0, true, false, false) != 1.0 ||
-         dr_fp_fused_portable(0x1p-1000, -most, 0.0, true) != -0x1p24) && failures++ < 20u)
+    if ((dr_native_fp_madd(0x1p-1000, most, 0.0, true, false, false, 0) != 0x1p24 ||
+         dr_native_fp_madd(0.0, most, 1.0, true, false, false, 0) != 1.0 ||
+         dr_fp_fused_portable(0x1p-1000, -most, 0.0, true, false) != -0x1p24) && failures++ < 20u)
         fputs("frC next to 2^1024\n", stderr);
+    /* The non-IEEE mode, next to the operations that are not fused: 2^-140,
+     * just below 2^-126 and rounded up to it, 2^-126, and a double's own end. */
+    const u32 ni = DR_NATIVE_FPSCR_NI;
+    if ((!same(dr_native_fp_madd(0x1p-70, 0x1p-70, 0.0, true, false, false, ni), 0.0) ||
+         !same(dr_native_fp_single(0x1p-70 * 0x1p-70, ni), 0.0) ||
+         !same(dr_native_fp_madd(0x1p-70, 0x1p-70, 0.0, true, false, false, 0), 0x1p-140) ||
+         !same(dr_native_fp_madd(-0x1p-70, 0x1p-70, 0.0, true, false, true, ni), 0.0) ||
+         !same(dr_native_fp_madd(-0x1p-100, 0x1p-100, 0x1p-126, true, false, false, ni), 0.0) ||
+         !same(dr_native_fp_madd(-0x1p-100, 0x1p-100, 0x1p-126, true, false, false, 0), 0x1p-126) ||
+         !same(dr_native_fp_madd(0x1p-100, 0x1p-100, 0x1p-126, true, false, false, ni), 0x1p-126) ||
+         !same(dr_native_fp_madd(0x1p-540, 0x1p-540, 0.0, false, false, false, ni), 0.0) ||
+         !same(dr_native_fp_madd(-0x1p-540, 0x1p-540, 0x1p-1022, false, false, false, ni), 0.0) ||
+         !same(dr_native_fp_madd(-0x1p-540, 0x1p-540, 0x1p-1022, false, false, false, 0), 0x1p-1022)) && failures++ < 20u)
+        fputs("non-IEEE mode\n", stderr);
 }
 
 static void check_others(f64 a, f64 b) {
@@ -301,7 +318,7 @@ int main(void) {
     }
     const bool hardware = dr_fp_fused_in_hardware();
     dr_fp_fused_use_portable(true);
-    if (dr_fp_fused_in_hardware() || !same(dr_fp_fused(0x1p1023, 0x1p1023, -HUGE_VAL, false), -HUGE_VAL))
+    if (dr_fp_fused_in_hardware() || !same(dr_fp_fused(0x1p1023, 0x1p1023, -HUGE_VAL, false, false), -HUGE_VAL))
         ++failures;
     dr_fp_fused_use_portable(false);
     printf("%llu fused operations, in hardware here: %s; the library's fma is off for %llu doubles; %u failed\n",

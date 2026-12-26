@@ -88,10 +88,10 @@ void dr_native_links_unbind_module(DrNativeLinks* links, const DrNativeModule* m
 f64 dr_native_fp_round_frc(f64 value) { return dr_fp_round_frc(value); }
 
 /* Every single result that rounding the double sum again might not give. */
-f64 dr_native_fp_settle(f64 a, f64 c, f64 addend, f64 sum) {
+f64 dr_native_fp_settle(f64 a, f64 c, f64 addend, f64 sum, u32 fpscr) {
     if (sum == 0.0 && (a == 0.0 || c == 0.0 || fabs(addend) >= 0x1p-1000))
         return sum; /* the product was exact */
-    return dr_fp_fused(a, c, addend, true);
+    return dr_fp_fused(a, c, addend, true, (fpscr & 4u) != 0);
 }
 
 f64 dr_native_fp_madd_nan(f64 a, f64 c, f64 b, f64 addend, bool negate) {
@@ -104,6 +104,6 @@ f64 dr_native_fp_madd_nan(f64 a, f64 c, f64 b, f64 addend, bool negate) {
     return dr_native_float64(0x7ff8000000000000ull);
 }
 
-f64 dr_native_fp_fused(f64 a, f64 c, f64 addend, bool single) {
-    return dr_fp_fused(a, c, addend, single);
+f64 dr_native_fp_fused(f64 a, f64 c, f64 addend, bool single, u32 fpscr) {
+    return dr_fp_fused(a, c, addend, single, (fpscr & 4u) != 0);
 }

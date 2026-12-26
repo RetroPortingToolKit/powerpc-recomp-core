@@ -145,10 +145,12 @@ static void round_factor(f64* a, f64* c) {
  * the exponent of the other. Up to 20 places nothing falls out. Beyond, the
  * terms differ by more than 2^18, so the sum keeps its first bit at 123 or
  * above, far from the last place, where a one stands for all that fell out. */
-static f64 in_integers(f64 a, f64 c, f64 b, bool single) {
+static f64 in_integers(f64 a, f64 c, f64 b, bool single, bool flush) {
     const u64 left = bits_of(a), right = bits_of(c), other = bits_of(b);
     if (!finite(left) || a == 0.0 || c == 0.0) {
         const f64 result = a * c + b; /* infinite, or b itself */
+        if (flush && fabs(result) < (single ? 0x1p-126 : 0x1p-1022))
+            return copysign(0.0, result);
         return single ? (f64)(f32)result : result;
     }
     int ea, ec, exponent;
@@ -185,6 +187,8 @@ static f64 in_integers(f64 a, f64 c, f64 b, bool single) {
     int top = 127;
     while (!((top >= 64 ? sum.high >> (top - 64) : sum.low >> top) & 1u))
         --top;
+    if (flush && exponent + top < (single ? -126 : -1022))
+        return negative ? -0.0 : 0.0;
     const int digits = single ? 24 : 53, last = single ? -149 : -1074;
     int unit = exponent + top - (digits - 1);
     if (unit < last)
@@ -198,13 +202,13 @@ static f64 in_integers(f64 a, f64 c, f64 b, bool single) {
     return assemble(kept, unit, negative, single);
 }
 
-f64 dr_fp_fused_portable(f64 a, f64 c, f64 b, bool single) {
+f64 dr_fp_fused_portable(f64 a, f64 c, f64 b, bool single, bool flush) {
     f64 result;
     if (without_rounding(a, c, b, &result))
         return result;
     if (single)
         round_factor(&a, &c);
-    return in_integers(a, c, b, single);
+    return in_integers(a, c, b, single, flush);
 }
 
 static bool only_integers;
@@ -214,8 +218,10 @@ void dr_fp_fused_use_portable(bool only) { only_integers = only; }
 /* Fused hardware rounds the exact sum to a double once. That is the result for
  * a double. For a single it is rounded again, which is the same as rounding
  * once unless it lies halfway between two singles, where the exact sum may lie
- * beside it. Below the normal singles that place moves: all of them go the
- * portable way. */
+ * beside it. Below the normal singles that place moves. With `flush` a result
+ * there is zero, and the double tells it unless it is the smallest normal
+ * number itself, to which the exact sum may have been rounded up. What the
+ * double does not tell goes the portable way. */
 #if (defined(__GNUC__) || defined(__clang__)) && defined(__FP_FAST_FMA)
 #define FUSED_HARDWARE 1
 static inline bool has_hardware(void) { return true; }
@@ -233,26 +239,32 @@ bool dr_fp_fused_in_hardware(void) { return has_hardware() && !only_integers; }
 
 /* Only the arithmetic differs from the portable way: what comes before it is
  * the same code. */
-f64 dr_fp_fused(f64 a, f64 c, f64 b, bool single) {
+f64 dr_fp_fused(f64 a, f64 c, f64 b, bool single, bool flush) {
     f64 result;
     if (!dr_fp_fused_in_hardware())
-        return dr_fp_fused_portable(a, c, b, single);
+        return dr_fp_fused_portable(a, c, b, single, flush);
     if (without_rounding(a, c, b, &result))
         return result;
     if (single)
         round_factor(&a, &c);
     result = fused_hardware(a, c, b);
-    if (!single)
+    const f64 size = fabs(result), least = single ? 0x1p-126 : 0x1p-1022;
+    if (size > least) {
+        if (!single)
+            return result;
+        if ((bits_of(result) & 0x1fffffffull) != 0x10000000ull)
+            return (f64)(f32)result;
+    } else if (flush && size < least) {
+        return copysign(0.0, result);
+    } else if (!single && !flush) {
         return result;
-    const u64 bits = bits_of(result);
-    if ((bits & 0x1fffffffull) == 0x10000000ull || (bits >> 52 & 0x7ffu) < 897u)
-        return in_integers(a, c, b, true);
-    return (f64)(f32)result;
+    }
+    return in_integers(a, c, b, single, flush);
 }
 #else
 bool dr_fp_fused_in_hardware(void) { return false; }
 
-f64 dr_fp_fused(f64 a, f64 c, f64 b, bool single) {
-    return dr_fp_fused_portable(a, c, b, single);
+f64 dr_fp_fused(f64 a, f64 c, f64 b, bool single, bool flush) {
+    return dr_fp_fused_portable(a, c, b, single, flush);
 }
 #endif
