@@ -117,6 +117,34 @@ static bool map_window(void) {
 }
 #endif
 
+#if FLAT_HOST_ATOMICS
+#include "backend/native_function_flat_atomic.h"
+static unsigned reserved, refused;
+static bool reserved_here; /* by the function below, and not by a test that sets the registers */
+static u32 reserved_value, other_core; /* what another core stores behind the next load */
+u32 dr_native_load_reserved(DrNativeCpu* cpu, u8* mem, u32 ea) {
+    (void)mem;
+    ++reserved;
+    reserved_here = true;
+    cpu->state.reserve_addr = ea;
+    cpu->state.reserve_valid = true;
+    reserved_value = (u32)guest_read(ea, 4);
+    if (other_core)
+        guest_write(ea, other_core, 4);
+    other_core = 0;
+    return reserved_value;
+}
+bool dr_native_store_conditional(DrNativeCpu* cpu, u8* mem, u32 ea, u32 value) {
+    (void)mem;
+    const bool held = cpu->state.reserve_valid && (!reserved_here || (u32)guest_read(ea, 4) == reserved_value);
+    cpu->state.reserve_valid = reserved_here = false;
+    refused += !held;
+    if (held)
+        guest_write(ea, value, 4);
+    return held;
+}
+#endif
+
 /* --- host ------------------------------------------------------------- */
 
 static void service(DrNativeCpu* cpu, u32 pc) {
@@ -728,6 +756,16 @@ static int control(void) {
     run(&cpu);
     CHECK(guest_read(word, 4) == 42 && !cpu.state.reserve_valid && cpu.state.reserve_addr == word &&
           cpu.instruction_pc == fx.atomic + 8u + FLAT_BIAS);
+#if FLAT_HOST_ATOMICS
+    reserved = refused = 0;
+    /* Another core stores between the two: the loop comes round again. */
+    guest_write(word, 41, 4);
+    cpu = start(fx.atomic);
+    cpu.state.gpr[4] = word;
+    other_core = 50;
+    run(&cpu);
+    CHECK(guest_read(word, 4) == 51 && !cpu.state.reserve_valid && reserved == 2 && refused == 1);
+#endif
 
     memset(guest(SCRATCH, 128), 0xee, 128);
     cpu = start(fx.clear);

@@ -77,7 +77,7 @@ CMake manifests record `DR_NATIVE_INSTRUCTION_STATE` /
 ## Hosts with a flat guest address space (Wii U)
 
 `function-native-rpx MODULE NAME OUTPUT_DIRECTORY [--relocatable]
-[--accept-unentered none|ADDRESS,...]` emits an RPX or RPL against `backend/native_function_flat_abi.h`. That ABI is versioned
+[--host-atomics] [--accept-unentered none|ADDRESS,...]` emits an RPX or RPL against `backend/native_function_flat_abi.h`. That ABI is versioned
 separately and shares no layout with the ABI above, which it leaves unchanged.
 
 - Guest address X is `mem+X` for all 32 bits. The host reserves 4 GiB and at
@@ -98,6 +98,13 @@ separately and shares no layout with the ABI above, which it leaves unchanged.
   redirect or an invalidated function needs no change to generated code. A run
   of register save or restore helpers is an entry as well: callers inline it and
   test its gate first.
+- `lwarx` and `stwcx.` keep the reservation in `CPUState`, which is right while the
+  host runs one guest thread at a time. With `--host-atomics` they call two functions
+  of the host (`native_function_flat_atomic.h`), for one that runs the guest's cores
+  on several of its threads. Only the files that have such an instruction change;
+  the ABI and `native_module.h` do not. The other generators do not have the option.
+- A file whose text stays the same is not written again, so a build compiles only
+  what differs after a change of the generator or its options.
 - `native_module.h` binds the shards to one `DrNativeModule`: entries, gates,
   imports, exports and, with `--relocatable`, operands and the load bias. The
   output carries the ABI version it was generated for, as text, and does not

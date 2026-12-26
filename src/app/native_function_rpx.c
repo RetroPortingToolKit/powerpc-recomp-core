@@ -36,7 +36,7 @@ typedef struct {
     size_t field_count, operand_count;
     const char* name;
     char suffix[80];
-    bool relocatable;
+    bool relocatable, host_atomics;
     size_t* gates; /* per symbol, the entry that holds it */
     DrDiscoveryNotes notes;
     Reference* references; /* to code without an entry, by target */
@@ -447,6 +447,57 @@ static bool collect_unentered(Rpx* rpx) {
     return true;
 }
 
+/* A generated file is written beside the one that is there and takes its place only
+ * when it differs. Thousands of files come out of a module, and a build compiles again
+ * whatever has a new date. */
+typedef struct {
+    FILE* file;
+    char path[4096];
+} Output;
+
+static FILE* open_output(Output* output, const char* directory, const char* name) {
+    char beside[64];
+    if (snprintf(beside, sizeof(beside), "%s.new", name) >= (int)sizeof(beside) ||
+        snprintf(output->path, sizeof(output->path), "%s/%s", directory, name) >= (int)sizeof(output->path))
+        return NULL;
+    return output->file = dr_native_open_output(directory, beside);
+}
+
+static bool same_contents(const char* path, const char* other) {
+    FILE* a = fopen(path, "rb");
+    FILE* b = a ? fopen(other, "rb") : NULL;
+    bool same = b != NULL;
+    while (same) {
+        char x[4096], y[4096];
+        const size_t got = fread(x, 1, sizeof(x), a);
+        same = fread(y, 1, sizeof(y), b) == got && !memcmp(x, y, got) && !ferror(a) && !ferror(b);
+        if (got < sizeof(x))
+            break;
+    }
+    if (a)
+        fclose(a);
+    if (b)
+        fclose(b);
+    return same;
+}
+
+static bool close_output(Output* output) {
+    char beside[sizeof(output->path) + 4];
+    const bool failed = ferror(output->file) != 0;
+    const bool written = !fclose(output->file) && !failed;
+    output->file = NULL;
+    snprintf(beside, sizeof(beside), "%s.new", output->path);
+    if (!written || same_contents(beside, output->path)) {
+        remove(beside);
+        return written;
+    }
+    remove(output->path); /* rename replaces nothing on Windows */
+    if (!rename(beside, output->path))
+        return true;
+    fprintf(stderr, "cannot write native function output '%s'\n", output->path);
+    return false;
+}
+
 /* Writes native_report.txt, and the start of what nothing can enter to stdout. */
 static bool write_report(Rpx* rpx, const char* directory) {
     enum { LOGGED_PLACES = 16, LOGGED_SITES = 4 };
@@ -457,7 +508,8 @@ static bool write_report(Rpx* rpx, const char* directory) {
         closed += !rpx->entered[i];
     const size_t unknown = count_branches(rpx, DR_BRANCH_UNKNOWN), pointers = count_branches(rpx, DR_BRANCH_POINTER),
                  switches = count_branches(rpx, DR_BRANCH_SWITCH);
-    FILE* out = dr_native_open_output(directory, "native_report.txt");
+    Output output = {0};
+    FILE* out = open_output(&output, directory, "native_report.txt");
     if (!out)
         return false;
     fprintf(out, "%s\n\n%zu places without an entry: %zu addresses that the module names, %zu computed branches to unknown places\n",
@@ -482,8 +534,7 @@ static bool write_report(Rpx* rpx, const char* directory) {
            rpx->name, rpx->unentered_count, closed, unknown, rpx->interior_count - closed, rpx->notes.runs_on_count, pointers);
     list_references(stdout, rpx, false, LOGGED_PLACES, LOGGED_SITES);
     list_branches(stdout, rpx, DR_BRANCH_UNKNOWN, LOGGED_PLACES);
-    const bool written = !ferror(out);
-    return !fclose(out) && written;
+    return close_output(&output);
 }
 
 /* Addresses of eight digits with commas between them, or `none`. */
@@ -534,6 +585,7 @@ static bool check_accepted(const Rpx* rpx, const u32* accepted, size_t count, co
 
 static bool emit_functions(const Rpx* rpx, const char* directory, FILE* manifest, FILE* catalog,
                            size_t* functions, unsigned* shards) {
+    Output output = {0};
     FILE* shard = NULL;
     u32 words = 0;
     bool ok = true;
@@ -544,11 +596,9 @@ static bool emit_functions(const Rpx* rpx, const char* directory, FILE* manifest
         if (!shard || words >= SHARD_WORDS) {
             char name[32];
             snprintf(name, sizeof(name), "native_%04u.c", (*shards)++);
-            if (shard && fclose(shard)) {
-                shard = NULL;
+            if (shard && !close_output(&output))
                 return false;
-            }
-            if (!(shard = dr_native_open_output(directory, name)))
+            if (!(shard = open_output(&output, directory, name)))
                 return false;
             fprintf(manifest, "    \"${CMAKE_CURRENT_LIST_DIR}/%s\"\n", name);
             fputs("#include \"native_module.h\"\n\n", shard);
@@ -566,6 +616,7 @@ static bool emit_functions(const Rpx* rpx, const char* directory, FILE* manifest
             .flat = true, .index = rpx->gates[i], .symbol_suffix = rpx->suffix,
             .symbol_gates = rpx->gates, .enter_anywhere = s->kind != DR_NATIVE_FUNCTION,
             .interior = rpx->interior, .interior_count = rpx->interior_count, .entered = rpx->entered,
+            .host_atomics = rpx->host_atomics,
         };
         const u8* code = image_bytes(&rpx->module, s->address, s->size);
         const DrNativeSymbol body = {s->address, s->size, DR_NATIVE_FUNCTION, 0};
@@ -577,7 +628,7 @@ static bool emit_functions(const Rpx* rpx, const char* directory, FILE* manifest
         words += s->size / 4u;
         ++*functions;
     }
-    return !(shard && fclose(shard)) && ok;
+    return (!shard || close_output(&output)) && ok;
 }
 
 static void write_catalog(FILE* out, const Rpx* rpx, size_t functions) {
@@ -640,9 +691,10 @@ static void write_catalog(FILE* out, const Rpx* rpx, size_t functions) {
 }
 
 static bool emit_module(const Rpx* rpx, const char* directory, size_t* functions, unsigned* shards) {
-    FILE* header = dr_native_open_output(directory, "native_module.h");
-    FILE* manifest = header ? dr_native_open_output(directory, "native_sources.cmake") : NULL;
-    FILE* catalog = manifest ? dr_native_open_output(directory, "native_catalog.c") : NULL;
+    Output outputs[3] = {{0}};
+    FILE* header = open_output(&outputs[0], directory, "native_module.h");
+    FILE* manifest = header ? open_output(&outputs[1], directory, "native_sources.cmake") : NULL;
+    FILE* catalog = manifest ? open_output(&outputs[2], directory, "native_catalog.c") : NULL;
     bool ok = catalog != NULL;
     if (ok) {
         write_header(header, rpx);
@@ -654,13 +706,9 @@ static bool emit_module(const Rpx* rpx, const char* directory, size_t* functions
         write_catalog(catalog, rpx, *functions);
         fprintf(manifest, ")\nset(DR_NATIVE_FLAT_ABI %u)\n", DR_NATIVE_FLAT_ABI_VERSION);
     }
-    FILE* files[] = {header, manifest, catalog};
-    for (unsigned i = 0; i < 3; ++i) {
-        if (files[i] && ferror(files[i]))
+    for (unsigned i = 0; i < 3; ++i)
+        if (outputs[i].file && !close_output(&outputs[i]))
             ok = false;
-        if (files[i] && fclose(files[i]))
-            ok = false;
-    }
     return ok;
 }
 
@@ -672,6 +720,8 @@ int dr_native_function_rpx_main(int argc, char** argv) {
     for (int i = 5; i < argc && usable; ++i) {
         if (!strcmp(argv[i], "--relocatable")) {
             rpx.relocatable = true;
+        } else if (!strcmp(argv[i], "--host-atomics")) {
+            rpx.host_atomics = true;
         } else if (!strcmp(argv[i], "--accept-unentered") && i + 1 < argc) {
             gated = true;
             usable = read_accepted(argv[++i], &accepted, &accepted_count);
@@ -680,7 +730,7 @@ int dr_native_function_rpx_main(int argc, char** argv) {
         }
     }
     if (!usable) {
-        fprintf(stderr, "usage: %s function-native-rpx MODULE NAME OUTPUT_DIRECTORY [--relocatable] [--accept-unentered none|ADDRESS,...]\n",
+        fprintf(stderr, "usage: %s function-native-rpx MODULE NAME OUTPUT_DIRECTORY [--relocatable] [--host-atomics] [--accept-unentered none|ADDRESS,...]\n",
                 argv[0]);
         free(accepted);
         return 1;

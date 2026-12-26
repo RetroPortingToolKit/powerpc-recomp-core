@@ -231,6 +231,10 @@ static bool emit_flat_body(FILE* out, const PPCInst* in, const NativeRegisters* 
     case PPC_OP_LWARX:
         emit_flat_at(out, in->address);
         emit_address(out, in, MEM_INDEXED, NULL);
+        if (regs->host_atomics) {
+            fprintf(out, "    r[%u] = dr_native_load_reserved(cpu,mem,ea);\n    }\n", in->rD);
+            return true;
+        }
         fprintf(out, "    r[%u] = dr_native_memory_read(cpu,mem,ea,4,%s);\n"
                      "    cpu->state.reserve_addr = ea; cpu->state.reserve_valid = true;\n    }\n",
                 in->rD, timing_arguments(NATIVE_FLAT));
@@ -238,6 +242,12 @@ static bool emit_flat_body(FILE* out, const PPCInst* in, const NativeRegisters* 
     case PPC_OP_STWCX:
         emit_flat_at(out, in->address);
         emit_address(out, in, MEM_INDEXED, NULL);
+        if (regs->host_atomics) {
+            fprintf(out, "    const bool held = dr_native_store_conditional(cpu,mem,ea,r[%u]);\n"
+                         "    cr = (cr & 0x0fffffffu) | (held ? 0x20000000u : 0u) | ((xer >> 3) & 0x10000000u);\n"
+                         "    }\n", in->rS);
+            return true;
+        }
         fprintf(out, "    const bool held = cpu->state.reserve_valid;\n"
                      "    cpu->state.reserve_valid = false;\n"
                      "    if (held) dr_native_memory_write(cpu,mem,ea,4,r[%u],%s);\n"

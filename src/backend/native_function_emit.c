@@ -40,6 +40,8 @@ typedef struct {
     NativeFpSites* fp_sites;
     /* native_function_flat_abi.h instead of native_function_abi.h. */
     bool flat;
+    /* DrNativeEmission's of the same name. */
+    bool host_atomics;
     const char* suffix;
 } NativeRegisters;
 
@@ -1001,6 +1003,7 @@ bool dr_emit_native_function(FILE* out, const DrNativeSymbols* symbols,
     const size_t relocation_count=emission->relocation_count;
     const NativeAccess access=emission->flat ? NATIVE_FLAT : emission->checked_memory ? NATIVE_CHECKED : NATIVE_RAW;
     /* The flat ABI has fibers and gates in place of these single-title hooks. */
+    if(emission->host_atomics && !emission->flat)return false;
     if(emission->flat && (emission->rel_action!=DR_NATIVE_REL_NO_TRANSITION || emission->observe_entry ||
        emission->observe_scope || emission->timebase_wait || emission->thread_save_site || emission->thp_call_site))
         return false;
@@ -1049,7 +1052,7 @@ bool dr_emit_native_function(FILE* out, const DrNativeSymbols* symbols,
     }
     NativeFpSites fp_sites={0};
     NativeRegisters registers={.lean=emission->lean || emission->flat,.fp_sites=&fp_sites,
-        .flat=emission->flat,.suffix=emission->symbol_suffix ? emission->symbol_suffix : ""};
+        .flat=emission->flat,.host_atomics=emission->host_atomics,.suffix=emission->symbol_suffix ? emission->symbol_suffix : ""};
     const NativeRegisters* regs=&registers;
     /* A guest call returns with complete published state. Its return point
      * is a native continuation entry unless the function has entry or exit
@@ -1159,6 +1162,12 @@ bool dr_emit_native_function(FILE* out, const DrNativeSymbols* symbols,
         return false;
     }
     if (registers.flat) {
+        /* Only files that need it name the header, so that the option changes no other. */
+        for (u32 i = 0; registers.host_atomics && i < count; ++i)
+            if (instructions[i].op == PPC_OP_LWARX || instructions[i].op == PPC_OP_STWCX) {
+                fputs("#include \"backend/native_function_flat_atomic.h\"\n", out);
+                break;
+            }
         emit_flat_function(out,symbols,function,instructions,count,emission,&registers,flow,leaders,
                            BRANCH_TARGET,points,point_count);
         free(points);

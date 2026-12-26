@@ -56,6 +56,11 @@ typedef struct {
     const u32* interior;
     size_t interior_count;
     u8* entered;
+    /* Flat ABI: lwarx and stwcx. call the host (native_function_flat_atomic.h)
+     * instead of keeping the reservation in CPUState alone. For a host that runs
+     * the guest's cores on several of its threads. Without it, the text is what
+     * it was before there was a choice. */
+    bool host_atomics;
 } DrNativeEmission;
 
 /* Emit one host function. The caller writes the ABI include and supplies

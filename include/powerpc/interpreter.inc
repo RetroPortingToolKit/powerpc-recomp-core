@@ -42,6 +42,23 @@
 #ifndef DR_INTERPRETER_WRITE64
 #define DR_INTERPRETER_WRITE64(cpu,ea,value,cia) mem_write64(cpu,ea,value,cia)
 #endif
+/* lwarx and stwcx. A host that runs guest cores on several of its threads has
+ * its own: the first returns the word, the second whether it was stored. */
+#ifndef DR_INTERPRETER_LOAD_RESERVED
+#define DR_INTERPRETER_LOAD_RESERVED(cpu,ea,cia) dr_interpreter_load_reserved(cpu,ea,cia)
+#define DR_INTERPRETER_STORE_CONDITIONAL(cpu,ea,value,cia) dr_interpreter_store_conditional(cpu,ea,value,cia)
+static u32 dr_interpreter_load_reserved(CPUState* cpu, u32 ea, u32 cia) {
+    const u32 value = DR_INTERPRETER_READ32(cpu, ea, cia);
+    cpu->reserve_addr = ea; cpu->reserve_valid = true;
+    return value;
+}
+static int dr_interpreter_store_conditional(CPUState* cpu, u32 ea, u32 value, u32 cia) {
+    const int held = cpu->reserve_valid;
+    cpu->reserve_valid = false;
+    if (held) DR_INTERPRETER_WRITE32(cpu, ea, value, cia);
+    return held;
+}
+#endif
 #ifndef DR_INTERPRETER_ICBI
 #define DR_INTERPRETER_ICBI(cpu,ea) ppc_icbi(cpu,ea)
 #endif
@@ -446,12 +463,9 @@ static int execute_integer(CPUState* cpu, const PPCInst* in) {
         break;
     }
     case PPC_OP_LWARX:
-        ea = xform_ea(cpu, in, 0); cpu->gpr[in->rD] = DR_INTERPRETER_READ32(cpu, ea, in->address);
-        cpu->reserve_addr = ea; cpu->reserve_valid = true; break;
+        ea = xform_ea(cpu, in, 0); cpu->gpr[in->rD] = DR_INTERPRETER_LOAD_RESERVED(cpu, ea, in->address); break;
     case PPC_OP_STWCX: {
-        ea = xform_ea(cpu, in, 0); int success = cpu->reserve_valid;
-        cpu->reserve_valid = false;
-        if (success) DR_INTERPRETER_WRITE32(cpu, ea, cpu->gpr[in->rS], in->address);
+        ea = xform_ea(cpu, in, 0); const int success = DR_INTERPRETER_STORE_CONDITIONAL(cpu, ea, cpu->gpr[in->rS], in->address);
         cpu->cr = (cpu->cr & 0x0FFFFFFFu) | ((success ? 2u : 0u) << 28) |
                   ((cpu->xer >> 3) & 0x10000000u);
         break;
