@@ -2,6 +2,7 @@
 // Copyright (C) 2026 ExpansionPak
 
 #include "cpu.h"
+#include "fp_fused.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1070,6 +1071,9 @@ bool ppc_fma(CPUState* cpu, f64 a, f64 c, f64 b, bool single,
     f64 addend = subtract ? -b : b;
     f64 result;
 
+#if defined(DR_CPU_EXACT_FUSED) && DR_CPU_EXACT_FUSED
+    result = dr_fp_fused(a, single ? dr_fp_force_25_bit(c) : c, addend, single);
+#else
     if (!single) {
         result = fma(a, c, addend);
     } else {
@@ -1088,6 +1092,7 @@ bool ppc_fma(CPUState* cpu, f64 a, f64 c, f64 b, bool single,
         }
         result = (f64)(f32)result;
     }
+#endif
 
     if (isnan(result)) {
         u32 invalid = 0;

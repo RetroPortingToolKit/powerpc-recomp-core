@@ -5,6 +5,7 @@
 #include "backend/native_function_flat_version.h"
 #define DR_NATIVE_GENERATED_ABI DR_NATIVE_FLAT_ABI_VERSION
 #include "backend/native_function_flat_fp.h"
+#include "cpu/fp_fused.h"
 #include <stdio.h>
 
 #define COUNT(a) (sizeof(a) / sizeof(*(a)))
@@ -141,35 +142,6 @@ static f64 reference_madd(f64 a, f64 c, f64 b, bool single, bool subtract, bool 
     return negate ? -value : value;
 }
 
-/* --- what the helpers replace --------------------------------------------- */
-
-/* One library fma, as compiled code called it before. */
-static f64 former_madd(f64 a, f64 c, f64 b, bool single, bool subtract, bool negate) {
-    const f64 addend = subtract ? -b : b;
-    const f64 factor = single ? reference_frc(c) : c;
-    f64 result = fma(a, factor, addend);
-    if (single) {
-        u64 bits = dr_native_float64_bits(result);
-        if ((bits & 0x1fffffffull) == 0x10000000ull) {
-            const f64 a_prime = addend - result;
-            const f64 b_prime = result + a_prime;
-            const f64 error = fma(a, factor, a_prime) + (addend - b_prime);
-            if (error != 0.0) {
-                if ((error > 0.0) == (result > 0.0))
-                    ++bits;
-                else
-                    --bits;
-                result = dr_native_float64(bits);
-            }
-        }
-        result = (f32)result;
-    }
-    if (isnan(result))
-        return isnan(a) ? dr_native_quiet(a) : isnan(b) ? dr_native_quiet(b)
-             : isnan(c) ? dr_native_quiet(c) : dr_native_float64(0x7ff8000000000000ull);
-    return negate ? -result : result;
-}
-
 /* --- the cases ------------------------------------------------------------ */
 
 static const u64 edges[] = {
@@ -226,37 +198,33 @@ static void near_tie(f64* a, f64* c, f64* b) {
         *b = -*b;
 }
 
-static unsigned long long cases, single_operands, beyond;
+static unsigned long long cases, library_off;
 static unsigned failures;
 
 static bool same(f64 a, f64 b) { return !memcmp(&a, &b, sizeof(a)); }
 
-static bool is_single(f64 value) {
-    return !(dr_native_float64_bits(value) & 0x1fffffffull);
-}
+static unsigned long long shown(f64 value) { return dr_native_float64_bits(value); }
 
 static void check(f64 a, f64 c, f64 b) {
     for (unsigned form = 0; form < 8u; ++form) {
         const bool single = form & 1u, subtract = form & 2u, negate = form & 4u;
+        const f64 expected = reference_madd(a, c, b, single, subtract, negate);
         const f64 result = dr_native_fp_madd(a, c, b, single, subtract, negate);
-        const f64 former = former_madd(a, c, b, single, subtract, negate);
         ++cases;
-        /* A product below the doubles is lost, and a correct fma still knows its sign. */
-        bool right = same(result, former) || (a != 0.0 && c != 0.0 && fabs(a * c) < 0x1p-1021);
-        /* Below the normal singles the tie has another place in the word. */
-        if (single && is_single(a) && is_single(c) && fabs(result) >= 0x1p-126) {
-            ++single_operands;
-            right = right && same(result, reference_madd(a, c, b, single, subtract, negate));
-        } else {
-            ++beyond;
-        }
-        if (!right && failures++ < 20u)
-            fprintf(stderr, "%s%s%s a=%016llx c=%016llx b=%016llx: %016llx, former %016llx, exact %016llx\n",
+        if (!same(result, expected) && failures++ < 20u)
+            fprintf(stderr, "%s%s%s a=%016llx c=%016llx b=%016llx: %016llx, not %016llx\n",
                     negate ? "fn" : "f", subtract ? "msub" : "madd", single ? "s" : "",
-                    (unsigned long long)dr_native_float64_bits(a), (unsigned long long)dr_native_float64_bits(c),
-                    (unsigned long long)dr_native_float64_bits(b), (unsigned long long)dr_native_float64_bits(result),
-                    (unsigned long long)dr_native_float64_bits(former),
-                    (unsigned long long)dr_native_float64_bits(reference_madd(a, c, b, single, subtract, negate)));
+                    shown(a), shown(c), shown(b), shown(result), shown(expected));
+        if (negate || isnan(expected))
+            continue;
+        /* Both ways of the host, whatever this one has. */
+        const f64 factor = single ? reference_frc(c) : c, addend = subtract ? -b : b;
+        if ((!same(dr_fp_fused_portable(a, factor, addend, single), expected) ||
+             !same(dr_fp_fused(a, factor, addend, single), expected)) && failures++ < 20u)
+            fprintf(stderr, "fused %u a=%016llx c=%016llx b=%016llx: portable %016llx, here %016llx, not %016llx\n",
+                    single, shown(a), shown(factor), shown(addend), shown(dr_fp_fused_portable(a, factor, addend, single)),
+                    shown(dr_fp_fused(a, factor, addend, single)), shown(expected));
+        library_off += !single && !same(fma(a, c, addend), expected);
     }
 }
 
@@ -296,7 +264,7 @@ int main(void) {
         check_others(random_double(0), random_double(0));
         check_others(a, a);
     }
-    printf("%llu fused operations, %llu of them against the exact result, %llu only against the former code; %u failed\n",
-           cases, single_operands, beyond, failures);
+    printf("%llu fused operations, in hardware here: %s; the library's fma is off for %llu doubles; %u failed\n",
+           cases, dr_fp_fused_in_hardware() ? "yes" : "no", library_off, failures);
     return failures != 0;
 }

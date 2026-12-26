@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "backend/native_function_flat_abi.h"
 #include "backend/native_function_fp.h"
+#include "cpu/fp_fused.h"
 
 enum { LINK_PAGES = 1 << 20, LINK_SLOTS = 1024 };
 
@@ -103,30 +104,13 @@ f64 dr_native_fp_round_frc(f64 value) {
     return dr_native_float64((bits & keep) + (bits & round));
 }
 
-/* sum is product+addend rounded to a double that lies halfway between two
- * singles. The discarded part, exact by Knuth's TwoSum, says to which side of
- * it the exact sum lies. */
-f64 dr_native_fp_off_tie(f64 product, f64 addend, f64 sum) {
-    const f64 left = addend - sum;
-    const f64 right = sum + left;
-    const f64 error = (product + left) + (addend - right);
-    const u64 bits = dr_native_float64_bits(sum);
-    if (error == 0.0)
-        return sum;
-    return dr_native_float64((error > 0.0) == (sum > 0.0) ? bits + 1u : bits - 1u);
+/* Every single result that rounding the double sum again might not give. */
+f64 dr_native_fp_settle(f64 a, f64 c, f64 addend, f64 sum) {
+    if (sum == 0.0 && (a == 0.0 || c == 0.0 || fabs(addend) >= 0x1p-1000))
+        return sum; /* the product was exact */
+    return dr_fp_fused(a, c, addend, true);
 }
 
 f64 dr_native_fp_fused(f64 a, f64 c, f64 addend, bool single) {
-    if (!single)
-        return fma(a, c, addend);
-    const f64 factor = dr_native_fp_round_frc(c);
-    f64 result = fma(a, factor, addend);
-    if ((dr_native_float64_bits(result) & 0x1fffffffull) == 0x10000000ull) {
-        const f64 left = addend - result;
-        const f64 right = result + left;
-        const f64 error = fma(a, factor, left) + (addend - right);
-        if (error != 0.0)
-            result = dr_native_float64(dr_native_float64_bits(result) + ((error > 0.0) == (result > 0.0) ? 1u : ~0ull));
-    }
-    return (f32)result;
+    return dr_fp_fused(a, single ? dr_native_fp_round_frc(c) : c, addend, single);
 }

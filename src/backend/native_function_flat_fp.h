@@ -21,7 +21,7 @@
 
 /* native_function_flat.c: what compiled code rarely needs. */
 f64 dr_native_fp_round_frc(f64 value);
-f64 dr_native_fp_off_tie(f64 product, f64 addend, f64 sum);
+f64 dr_native_fp_settle(f64 a, f64 c, f64 addend, f64 sum);
 f64 dr_native_fp_fused(f64 a, f64 c, f64 addend, bool single);
 
 static inline f64 dr_native_quiet(f64 value) {
@@ -58,24 +58,25 @@ static inline f64 dr_native_fp_frc(f64 value) {
     return dr_native_float64_bits(value) & 0x0fffffffull ? dr_native_fp_round_frc(value) : value;
 }
 
-/* a*c+b rounded once, whatever the host has for it.
+/* a*c+b rounded once, the same on every host.
  *
  * Single result, a and c singles, which is nearly every one: their product has
  * at most 48 bits and is exact in a double. The sum s is the exact value x
  * rounded to 53 bits, and rounding s again to 24 bits is rounding x once unless
  * s is a point halfway between two singles that x is not on: such a point is a
  * double itself, so rounding to 53 bits never carries x across it, only onto
- * it. dr_native_fp_off_tie() then moves s one unit back to the side of x.
- *
- * All other operands take the general way out of line. */
+ * it. Those sums, and all below the normal singles, where the halfway points
+ * have fewer digits and the product may be too small for a double, are settled
+ * from the exact sum out of line (cpu/fp_fused.c), like all other operands.
+ * A product too small for a double cannot move any larger sum. */
 static inline f64 dr_native_fp_madd(f64 a, f64 c, f64 b, bool single, bool subtract, bool negate) {
     const f64 addend = subtract ? -b : b;
     f64 result;
     if (single && !((dr_native_float64_bits(a) | dr_native_float64_bits(c)) & 0x1fffffffull)) {
-        const f64 product = a * c;
-        result = product + addend;
-        if (DR_NATIVE_UNLIKELY((dr_native_float64_bits(result) & 0x1fffffffull) == 0x10000000ull))
-            result = dr_native_fp_off_tie(product, addend, result);
+        result = a * c + addend;
+        const u64 bits = dr_native_float64_bits(result);
+        if (DR_NATIVE_UNLIKELY((bits & 0x1fffffffull) == 0x10000000ull || (bits >> 52 & 0x7ffu) < 897u))
+            result = dr_native_fp_settle(a, c, addend, result);
         result = (f32)result;
     } else {
         result = dr_native_fp_fused(a, c, addend, single);

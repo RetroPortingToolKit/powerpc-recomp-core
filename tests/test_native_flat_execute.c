@@ -39,7 +39,20 @@ static void guest_write(u32 address, unsigned long long value, unsigned size) {
 #include "native_module.h"
 #include "frontend/decoder.h"
 #include "backend/ppc_cycles.h"
+#include "cpu/fp_fused.h"
+/* As a core built with DOLRECOMP_EXACT_FUSED has it. */
+static bool exact_fma(CPUState* cpu, f64 a, f64 c, f64 b, bool single, bool subtract, bool negative, f64* output) {
+    if (!ppc_fma(cpu, a, c, b, single, subtract, negative, output))
+        return false;
+    if (!isnan(*output)) {
+        const f64 value = dr_fp_fused(a, single ? dr_native_fp_frc(c) : c, subtract ? -b : b, single);
+        *output = negative ? -value : value;
+    }
+    return true;
+}
+#define ppc_fma exact_fma
 #include <powerpc/interpreter.inc>
+#undef ppc_fma
 #include "rpx_fixture.h"
 #include "integer_reference.h"
 #include "frontend/container/rpx_module.h"
