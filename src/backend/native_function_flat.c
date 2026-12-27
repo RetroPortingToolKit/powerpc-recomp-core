@@ -107,3 +107,18 @@ f64 dr_native_fp_madd_nan(f64 a, f64 c, f64 b, f64 addend, bool negate) {
 f64 dr_native_fp_fused(f64 a, f64 c, f64 addend, bool single, u32 fpscr) {
     return dr_fp_fused(a, c, addend, single, (fpscr & 4u) != 0);
 }
+
+static bool signals(f64 value) {
+    return value != value && !(dr_native_float64_bits(value) & 0x0008000000000000ull);
+}
+
+/* Of operands that gave a NaN: a signalling one, or none that is a NaN itself. */
+bool dr_native_fp_invalid(f64 a, f64 b, f64 c) {
+    return signals(a) || signals(b) || signals(c) || (a == a && b == b && c == c);
+}
+
+bool dr_native_fp_estimate_excepts(f64 value, bool root, u32 fpscr) {
+    if (value == 0.0)
+        return (fpscr & 0x10u) != 0;
+    return (fpscr & 0x80u) && (signals(value) || (root && value < 0.0));
+}

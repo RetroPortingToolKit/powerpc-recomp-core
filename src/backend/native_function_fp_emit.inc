@@ -188,7 +188,7 @@ static bool emit_float(FILE* out,const PPCInst* in,NativeAccess checked,const ch
     case PPC_OP_MCRFS: {
         const unsigned src_shift=28u-4u*in->crfS;
         fprintf(out,"    cr = (cr & 0x%08Xu) | (((fpscr >> %u) & 15u) << %u);\n",~(15u<<dst_shift),src_shift,dst_shift);
-        fprintf(out,"    fpscr &= 0x%08Xu;\n",~((15u<<src_shift)&0x83f80700u));
+        fprintf(out,"    fpscr &= 0x%08Xu;\n",~((15u<<src_shift)&(regs->flat ? 0x9ff80700u : 0x83f80700u)));
         break;
     }
     default:

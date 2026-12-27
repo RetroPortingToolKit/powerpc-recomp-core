@@ -116,7 +116,11 @@ separately and shares no layout with the ABI above, which it leaves unchanged.
   `-DDOLRECOMP_EXACT_FUSED=ON`; FPSCR status bits are not updated. That option is off by
   default and for GameCube and Wii: without it the shared helpers trust the library's
   `fma`, ignore the non-IEEE mode in fused operations and can lose a NaN in frC, as
-  before. An interpreter beside this code also defines `DR_INTERPRETER_EXACT_FLOAT`.
+  before. An interpreter beside this code also defines `DR_INTERPRETER_EXACT_FLOAT`;
+  `powerpc/interpreter.inc` says what still differs.
+- With FPSCR[VE] or [ZE] set, an invalid operation or a division by zero leaves frD as it
+  was, a pair as a whole. No program exception is raised, and the enable bits for
+  overflow, underflow and inexact results do nothing.
 
 The relocations of a module decide what is compiled. A field in the file may hold
 anything, so `rpx_module_link` first writes every relocation to the module's own

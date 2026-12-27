@@ -898,16 +898,37 @@ static f64 random_float(bool single) {
     return single ? (f64)(f32)value : value;
 }
 
+/* What makes operations invalid or divides by zero, also in the second lane. */
+static f64 exceptional_float(void) {
+    static const u64 values[] = {0x7ff0000000000000ull, 0xfff0000000000000ull, 0, 0x8000000000000000ull,
+        0x3ff0000000000000ull, 0xbff0000000000000ull, 0x7ff4000000000000ull, 0x7ff8000000000001ull, 0x41e0000000000000ull};
+    f64 value;
+    memcpy(&value, &values[next_random() % (sizeof(values) / sizeof(*values))], 8);
+    return value;
+}
+
+/* False when the operation leaves its target alone, whatever that held. */
+static bool scalar_lane(const CPUState* s, void (*scalar)(CPUState*, u8, u8, u8), f64 a, f64 b, f64* result) {
+    f64 seen[2];
+    for (unsigned i = 0; i < 2; ++i) {
+        CPUState lane = *s;
+        lane.fpr[1] = a;
+        lane.fpr[2] = b;
+        lane.fpr[3] = i ? 1.0 : 2.0;
+        scalar(&lane, 3, 1, 2);
+        seen[i] = lane.fpr[3];
+    }
+    *result = seen[0];
+    return !memcmp(&seen[0], &seen[1], sizeof(seen[0]));
+}
+
 static void scalar_lanes(CPUState* s, void (*scalar)(CPUState*, u8, u8, u8), u8 d, f64 a0, f64 b0, f64 a1, f64 b1) {
-    CPUState lane = *s;
-    lane.fpr[1] = a0;
-    lane.fpr[2] = b0;
-    scalar(&lane, 3, 1, 2);
-    s->fpr[d] = lane.fpr[3];
-    lane.fpr[1] = a1;
-    lane.fpr[2] = b1;
-    scalar(&lane, 3, 1, 2);
-    s->ps1[d] = lane.fpr[3];
+    f64 x, y;
+    const bool first = scalar_lane(s, scalar, a0, b0, &x), second = scalar_lane(s, scalar, a1, b1, &y);
+    if (first && second) {
+        s->fpr[d] = x;
+        s->ps1[d] = y;
+    }
 }
 
 /* Expected state: the fixed-point results of integer_reference.h, the exact
@@ -931,8 +952,11 @@ static bool reference(CPUState* s, const PPCInst* in) {
     case PPC_OP_PS_MULS1: scalar_lanes(s, ppc_fmuls, d, s->fpr[a], s->ps1[c], s->ps1[a], s->ps1[c]); break;
     case PPC_OP_PS_SUM0: case PPC_OP_PS_SUM1: {
         const f64 kept = in->op == PPC_OP_PS_SUM0 ? s->ps1[c] : s->fpr[c];
-        scalar_lanes(s, ppc_fadds, d, s->fpr[a], s->ps1[b], s->fpr[a], s->ps1[b]);
-        *(in->op == PPC_OP_PS_SUM0 ? &s->ps1[d] : &s->fpr[d]) = kept;
+        f64 sum;
+        if (scalar_lane(s, ppc_fadds, s->fpr[a], s->ps1[b], &sum)) {
+            s->fpr[d] = in->op == PPC_OP_PS_SUM0 ? sum : kept;
+            s->ps1[d] = in->op == PPC_OP_PS_SUM0 ? kept : sum;
+        }
         break;
     }
     default:
@@ -955,6 +979,7 @@ static int compare_case(u32 index, unsigned* left, unsigned long long* compared)
         return 1;
     }
     const bool pair = in.op >= PPC_OP_PS_ADD && in.op <= PPC_OP_PS_SEL;
+    const bool reads_status = in.op == PPC_OP_MFFS || in.op == PPC_OP_MCRFS;
     const bool status = in.op == PPC_OP_MTFSF || in.op == PPC_OP_MTFSFI || in.op == PPC_OP_MTFSB0 || in.op == PPC_OP_MTFSB1;
     CPUState scratch = {0};
     const bool integer = integer_reference(&scratch, &in);
@@ -964,19 +989,25 @@ static int compare_case(u32 index, unsigned* left, unsigned long long* compared)
         for (unsigned i = 3; i < 32; ++i) {
             const u64 bits = next_random();
             cpu.state.gpr[i] = bits & 3u ? (u32)(bits >> 32) : (u32)((s64)bits >> 60);
-            cpu.state.fpr[i] = random_float(pair);
-            cpu.state.ps1[i] = random_float(pair);
+            cpu.state.fpr[i] = random_float(pair && next_random() & 3u);
+            cpu.state.ps1[i] = random_float(pair && next_random() & 3u);
         }
         for (unsigned i = 1; i < 3; ++i) {
-            cpu.state.fpr[i] = random_float(pair);
-            cpu.state.ps1[i] = random_float(pair);
+            cpu.state.fpr[i] = random_float(pair && next_random() & 3u);
+            cpu.state.ps1[i] = random_float(pair && next_random() & 3u);
+        }
+        for (unsigned i = 1; i < 5 && (round & 5u) == 5u; ++i) {
+            cpu.state.fpr[i] = exceptional_float();
+            cpu.state.ps1[i] = exceptional_float();
         }
         cpu.state.gpr[10] = SCRATCH + 0x40u + (round & 1 ? 0u : 4u * (round & 7u));
         cpu.state.gpr[11] = 4u * ((round >> 3) & 7u);
         cpu.state.cr = (u32)next_random();
         cpu.state.xer = (u32)next_random() & 0xe000007fu;
         cpu.state.ctr = (u32)next_random();
-        cpu.state.fpscr = round & 4u ? (u32)next_random() & 7u : 0u;
+        /* Every mode and enable bit; status bits, which compiled code never sets,
+         * only where they are read. */
+        cpu.state.fpscr = reads_status ? (u32)next_random() : round & 4u ? (u32)next_random() & 0xffu : 0u;
         cpu.state.reserve_valid = round & 1u;
         cpu.state.reserve_addr = SCRATCH;
         cpu.state.hid2 = PPC_HID2_PSE | PPC_HID2_LSQE;
@@ -1036,12 +1067,10 @@ static int compare_case(u32 index, unsigned* left, unsigned long long* compared)
                     cpu.state.reserve_valid == expected.reserve_valid;
         if (status)
             same = same && !((cpu.state.fpscr ^ expected.fpscr) & 0xffu);
-        for (unsigned i = 0; i < 32 && same; ++i) {
-            if (in.op == PPC_OP_MFFS && i == in.rD)
-                same = (u32)dr_native_float64_bits(cpu.state.fpr[i]) == (u32)dr_native_float64_bits(expected.fpr[i]);
-            else
-                same = same_float(cpu.state.fpr[i], expected.fpr[i]) && same_float(cpu.state.ps1[i], expected.ps1[i]);
-        }
+        if (in.op == PPC_OP_MCRFS) /* all but the summaries FEX and VX */
+            same = same && !((cpu.state.fpscr ^ expected.fpscr) & ~0x60000000u);
+        for (unsigned i = 0; i < 32 && same; ++i)
+            same = same_float(cpu.state.fpr[i], expected.fpr[i]) && same_float(cpu.state.ps1[i], expected.ps1[i]);
         if (!same) {
             fprintf(stderr, "case %u (%08X, op %d) differs in round %u: pc %08X work %llu cr %08X/%08X xer %08X/%08X "
                             "exception %X fpscr %08X\n", index, fx.cases[index], in.op, round, cpu.state.pc,

@@ -220,7 +220,13 @@ DR_FP_PRIVATE DrFpBinaryResult dr_fp_binary_fp(CPUState* cpu, DrFpBinaryOp op, f
     case DR_FP_DIV: result.value = a / b; break;
     }
 
-    if (op == DR_FP_DIV && isinf(result.value) && b == 0.0) {
+#if defined(DR_CPU_EXACT_FUSED) && DR_CPU_EXACT_FUSED
+    const bool by_zero = b == 0.0 && isfinite(a); /* infinity over zero is no exception */
+#else
+    const bool by_zero = b == 0.0;
+#endif
+
+    if (op == DR_FP_DIV && isinf(result.value) && by_zero) {
         result.exception = DR_FP_FPSCR_ZX;
     } else if (isnan(result.value)) {
         if (dr_fp_is_snan(a) || dr_fp_is_snan(b))

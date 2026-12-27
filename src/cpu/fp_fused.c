@@ -3,6 +3,7 @@
 #include <math.h>
 #include <string.h>
 
+/* No name here is one of a C library: math.h may declare finite and significand. */
 typedef struct { u64 high, low; } Wide;
 
 static u64 bits_of(f64 value) {
@@ -17,12 +18,12 @@ static f64 value_of(u64 bits) {
     return value;
 }
 
-static bool finite(u64 bits) {
+static bool fused_finite(u64 bits) {
     return (bits & 0x7ff0000000000000ull) != 0x7ff0000000000000ull;
 }
 
 /* A nonzero number as m * 2^exponent with bit 52 of m set. */
-static u64 significand(u64 bits, int* exponent) {
+static u64 fused_significand(u64 bits, int* exponent) {
     const int field = (int)(bits >> 52 & 0x7ffu);
     u64 m = bits & 0x000fffffffffffffull;
     *exponent = (field ? field : 1) - 1075;
@@ -92,7 +93,7 @@ f64 dr_fp_round_frc(f64 value) {
     const u64 bits = bits_of(value);
     const u64 fraction = bits & 0x000fffffffffffffull;
     u64 keep = 0xfffffffff8000000ull, round = 0x0000000008000000ull;
-    if (!finite(bits))
+    if (!fused_finite(bits))
         return value;
     if (!(bits & 0x7ff0000000000000ull)) {
         if (!fraction)
@@ -119,20 +120,20 @@ f64 dr_fp_round_frc(f64 value) {
  *
  * The host's a*c+b gives all but the first: nothing in them is rounded. */
 static bool without_rounding(f64 a, f64 c, f64 b, f64* result) {
-    if (finite(bits_of(a)) && finite(bits_of(c))) {
+    if (fused_finite(bits_of(a)) && fused_finite(bits_of(c))) {
         *result = b;
-        return !finite(bits_of(b));
+        return !fused_finite(bits_of(b));
     }
     *result = a * c + b;
     return true;
 }
 
 /* frC next to 2^1024 rounds up to it, which a double cannot hold. Dolphin's
- * notes on the console have it go on as that number. An infinite a is then as good as the finite product, which
- * is far above every single. */
+ * notes on the console have it go on as that number. An infinite a is then as
+ * good as the finite product, which is far above every single. */
 static void round_factor(f64* a, f64* c) {
     const f64 rounded = dr_fp_round_frc(*c);
-    if (finite(bits_of(rounded))) {
+    if (fused_finite(bits_of(rounded))) {
         *c = rounded;
     } else {
         *c = copysign(0x1p1023, *c);
@@ -147,20 +148,20 @@ static void round_factor(f64* a, f64* c) {
  * above, far from the last place, where a one stands for all that fell out. */
 static f64 in_integers(f64 a, f64 c, f64 b, bool single, bool flush) {
     const u64 left = bits_of(a), right = bits_of(c), other = bits_of(b);
-    if (!finite(left) || a == 0.0 || c == 0.0) {
+    if (!fused_finite(left) || a == 0.0 || c == 0.0) {
         const f64 result = a * c + b; /* infinite, or b itself */
         if (flush && fabs(result) < (single ? 0x1p-126 : 0x1p-1022))
             return copysign(0.0, result);
         return single ? (f64)(f32)result : result;
     }
     int ea, ec, exponent;
-    const u64 ma = significand(left, &ea), mc = significand(right, &ec);
+    const u64 ma = fused_significand(left, &ea), mc = fused_significand(right, &ec);
     Wide sum = shift_left(multiply(ma, mc), 20);
     bool negative = (left ^ right) >> 63;
     exponent = ea + ec - 20;
     if (b != 0.0) {
         int eb;
-        Wide addend = shift_left((Wide){0, significand(other, &eb)}, 73);
+        Wide addend = shift_left((Wide){0, fused_significand(other, &eb)}, 73);
         const bool against = other >> 63;
         eb -= 73;
         if (exponent >= eb) {
@@ -211,9 +212,9 @@ f64 dr_fp_fused_portable(f64 a, f64 c, f64 b, bool single, bool flush) {
     return in_integers(a, c, b, single, flush);
 }
 
-static bool only_integers;
+u64 dr_fp_fused_only_integers;
 
-void dr_fp_fused_use_portable(bool only) { only_integers = only; }
+void dr_fp_fused_use_portable(bool only) { dr_fp_fused_only_integers = only; }
 
 /* Fused hardware rounds the exact sum to a double once. That is the result for
  * a double. For a single it is rounded again, which is the same as rounding
@@ -235,7 +236,7 @@ __attribute__((target("fma"))) static f64 fused_hardware(f64 a, f64 c, f64 b) {
 #endif
 
 #ifdef FUSED_HARDWARE
-bool dr_fp_fused_in_hardware(void) { return has_hardware() && !only_integers; }
+bool dr_fp_fused_in_hardware(void) { return has_hardware() && !dr_fp_fused_only_integers; }
 
 /* Only the arithmetic differs from the portable way: what comes before it is
  * the same code. */

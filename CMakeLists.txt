@@ -74,9 +74,10 @@ endif()
 
 # Whether ppc_fma, and with it the interpreter, rounds fused operations exactly
 # instead of trusting the library's fma, and to zero in the non-IEEE mode, and
-# whether ppc_fmuls and ppc_fma keep a NaN in frC. Code of
-# function-native-rpx always does; a host of it turns this on. OFF leaves every
-# result of the shared helpers as it was, for GameCube and Wii.
+# whether ppc_fmuls and ppc_fma keep a NaN in frC, and whether infinity over zero
+# is no division by zero. Code of function-native-rpx always does; a host of it
+# turns this on. OFF leaves every result of the shared helpers as it was, for
+# GameCube and Wii.
 option(DOLRECOMP_EXACT_FUSED "Round the fused operations of the shared CPU helpers exactly, and keep a NaN in frC" OFF)
 if(DOLRECOMP_EXACT_FUSED)
     # cpu/fp_binary.h is also compiled into code that does not link dr_cpu.

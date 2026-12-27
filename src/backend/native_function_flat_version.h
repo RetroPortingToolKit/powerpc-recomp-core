@@ -7,9 +7,10 @@
  * generator does not pass for new code when it is compiled again.
  * 2: runs of register save and restore helpers are entries, and code that
  *    inlined one tests its gate. Code of version 1 ignores a change there.
- * 3: fused and paired operations are given FPSCR, and the host supplies the
- *    dr_native_fp_ functions of native_function_flat.c. Paired operations of
- *    version 2 still compile, and ignore the non-IEEE mode. */
+ * 3: fused and paired operations are given FPSCR, results stay out of frD when
+ *    an enabled exception says so, and the host supplies the dr_native_fp_
+ *    functions of native_function_flat.c. Other operations of version 2 still
+ *    compile, and ignore the non-IEEE mode in pairs and the enable bits. */
 #define DR_NATIVE_FLAT_ABI_VERSION 3u
 
 #endif

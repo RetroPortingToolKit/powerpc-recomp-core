@@ -7,9 +7,15 @@
  * The consumer supplies observed memory access, cache invalidation, dcbz and
  * FP-unavailable adapters. This file owns instruction semantics only; miss
  * accounting, capture, dispatch and device scheduling remain with the caller.
- * With DR_INTERPRETER_EXACT_FLOAT the double and the paired operations are those
- * of ppc_fadd and ppc_fadds and their like, in each lane: NaN operands, 25 bits
- * of frC and the non-IEEE mode as in the scalar single operations.
+ * With DR_INTERPRETER_EXACT_FLOAT, and a dr_cpu built with DOLRECOMP_EXACT_FUSED,
+ * registers, memory and compares are those of code from function-native-rpx. The
+ * double and the paired operations are ppc_fadd and ppc_fadds and their like, in
+ * each lane: NaN operands, 25 bits of frC and the non-IEEE mode as in the scalar
+ * single operations. An exception that the guest enabled with FPSCR[VE] or [ZE]
+ * keeps the result out of frD, of both lanes if either has one; no trap is taken.
+ * The status bits of FPSCR (FX to VXVC, FR, FI, FPRF, VXSOFT to VXCVI) stay
+ * different: only the interpreter sets them, so CR1 of a record form and what
+ * mffs and mcrfs read of them differ as well.
  */
 #ifndef POWERPC_RECOMP_INTERPRETER_INC
 #define POWERPC_RECOMP_INTERPRETER_INC
@@ -585,50 +591,91 @@ static int execute_integer(CPUState* cpu, const PPCInst* in) {
 }
 
 #ifdef DR_INTERPRETER_EXACT_FLOAT
-static f64 exact_lane(CPUState* cpu, void (*scalar)(CPUState*, u8, u8, u8), f64 a, f64 b) {
-    const f64 held[4] = {cpu->fpr[0], cpu->ps1[0], cpu->fpr[1], cpu->ps1[1]};
+/* One lane by the scalar operation. False when an enabled exception keeps the
+ * result: the helper then leaves its target alone, which holds a signalling NaN
+ * here, and no operation makes one of those. */
+static int exact_lane(CPUState* cpu, void (*scalar)(CPUState*, u8, u8, u8), f64 a, f64 b, f64* result) {
+    static const u64 unwritten = 0x7ff4000000000001ull;
+    f64 ps0[3], ps1[3];
+    int written;
+    memcpy(ps0, cpu->fpr, sizeof ps0);
+    memcpy(ps1, cpu->ps1, sizeof ps1);
     cpu->fpr[0] = a;
     cpu->fpr[1] = b;
-    scalar(cpu, 0, 0, 1);
-    const f64 result = cpu->fpr[0];
-    cpu->fpr[0] = held[0];
-    cpu->ps1[0] = held[1];
-    cpu->fpr[1] = held[2];
-    cpu->ps1[1] = held[3];
-    return result;
+    memcpy(&cpu->fpr[2], &unwritten, sizeof unwritten);
+    scalar(cpu, 2, 0, 1);
+    written = memcmp(&cpu->fpr[2], &unwritten, sizeof unwritten) != 0;
+    memcpy(result, &cpu->fpr[2], sizeof *result);
+    memcpy(cpu->fpr, ps0, sizeof ps0);
+    memcpy(cpu->ps1, ps1, sizeof ps1);
+    return written;
 }
 
 static int execute_exact_float(CPUState* cpu, const PPCInst* in) {
-    void (*scalar)(CPUState*, u8, u8, u8) = ppc_fadds;
-    const f64 *left = cpu->fpr, *right = cpu->ps1;
-    f64 x, y;
+    const f64 a0 = cpu->fpr[in->rA], a1 = cpu->ps1[in->rA];
+    const f64 b0 = cpu->fpr[in->rB], b1 = cpu->ps1[in->rB];
+    const f64 c0 = cpu->fpr[in->rC], c1 = cpu->ps1[in->rC];
+    void (*scalar)(CPUState*, u8, u8, u8);
+    f64 x = 0.0, y = 0.0;
+    int written = 1;
     switch (in->op) {
     case PPC_OP_FADD: ppc_fadd(cpu, in->rD, in->rA, in->rB); return 1;
     case PPC_OP_FSUB: ppc_fsub(cpu, in->rD, in->rA, in->rB); return 1;
     case PPC_OP_FMUL: ppc_fmul(cpu, in->rD, in->rA, in->rC); return 1;
     case PPC_OP_FDIV: ppc_fdiv(cpu, in->rD, in->rA, in->rB); return 1;
-    case PPC_OP_PS_SUM0: case PPC_OP_PS_SUM1:
-        x = exact_lane(cpu, scalar, left[in->rA], right[in->rB]);
-        y = in->op == PPC_OP_PS_SUM0 ? right[in->rC] : left[in->rC];
-        cpu->fpr[in->rD] = in->op == PPC_OP_PS_SUM0 ? x : y;
-        cpu->ps1[in->rD] = in->op == PPC_OP_PS_SUM0 ? y : x;
+    case PPC_OP_MFFS: cpu->fpr[in->rD] = bits_f64(0xfff8000000000000ull | cpu->fpscr); return 1;
+    case PPC_OP_MCRFS: {
+        /* Clears exception bits alone, never a mode or an enable bit. */
+        const u32 shift = 4u * (7u - in->crfS);
+        set_cr_field(cpu, in->crfD, (cpu->fpscr >> shift) & 0xFu);
+        cpu->fpscr &= ~((0xFu << shift) & 0x9FF80700u);
+        ppc_fpscr_updated(cpu);
         return 1;
-    case PPC_OP_PS_MUL: case PPC_OP_PS_MULS0: case PPC_OP_PS_MULS1:
-        x = in->op == PPC_OP_PS_MULS1 ? right[in->rC] : left[in->rC];
-        y = in->op == PPC_OP_PS_MULS0 ? left[in->rC] : right[in->rC];
-        x = exact_lane(cpu, ppc_fmuls, left[in->rA], x);
-        y = exact_lane(cpu, ppc_fmuls, right[in->rA], y);
-        break;
+    }
     case PPC_OP_PS_ADD: case PPC_OP_PS_SUB: case PPC_OP_PS_DIV:
         scalar = in->op == PPC_OP_PS_ADD ? ppc_fadds : in->op == PPC_OP_PS_SUB ? ppc_fsubs : ppc_fdivs;
-        x = exact_lane(cpu, scalar, left[in->rA], left[in->rB]);
-        y = exact_lane(cpu, scalar, right[in->rA], right[in->rB]);
+        written = exact_lane(cpu, scalar, a0, b0, &x);
+        written &= exact_lane(cpu, scalar, a1, b1, &y);
         break;
+    case PPC_OP_PS_MUL: case PPC_OP_PS_MULS0: case PPC_OP_PS_MULS1:
+        written = exact_lane(cpu, ppc_fmuls, a0, in->op == PPC_OP_PS_MULS1 ? c1 : c0, &x);
+        written &= exact_lane(cpu, ppc_fmuls, a1, in->op == PPC_OP_PS_MULS0 ? c0 : c1, &y);
+        break;
+    case PPC_OP_PS_SUM0: written = exact_lane(cpu, ppc_fadds, a0, b1, &x); y = c1; break;
+    case PPC_OP_PS_SUM1: written = exact_lane(cpu, ppc_fadds, a0, b1, &y); x = c0; break;
+    case PPC_OP_PS_MADD: case PPC_OP_PS_MSUB: case PPC_OP_PS_NMADD: case PPC_OP_PS_NMSUB:
+    case PPC_OP_PS_MADDS0: case PPC_OP_PS_MADDS1: {
+        const int subtract = in->op == PPC_OP_PS_MSUB || in->op == PPC_OP_PS_NMSUB;
+        const int negate = in->op == PPC_OP_PS_NMADD || in->op == PPC_OP_PS_NMSUB;
+        written = ppc_fma(cpu, a0, in->op == PPC_OP_PS_MADDS1 ? c1 : c0, b0, true, subtract, negate, &x);
+        written &= ppc_fma(cpu, a1, in->op == PPC_OP_PS_MADDS0 ? c0 : c1, b1, true, subtract, negate, &y);
+        break;
+    }
+    /* The second lane first: FPRF is that of ps0. */
+    case PPC_OP_PS_RES:
+        written = ppc_fres(cpu, b1, &y);
+        written &= ppc_fres(cpu, b0, &x);
+        break;
+    case PPC_OP_PS_RSQRTE:
+        written = ppc_frsqrte(cpu, b1, &y);
+        written &= ppc_frsqrte(cpu, b0, &x);
+        break;
+    /* Each lane as a single, which only a register that held a double shows. */
+    case PPC_OP_PS_NEG: x = (f64)(f32)-b0; y = (f64)(f32)-b1; break;
+    case PPC_OP_PS_ABS: x = (f64)(f32)fabs(b0); y = (f64)(f32)fabs(b1); break;
+    case PPC_OP_PS_NABS: x = (f64)(f32)-fabs(b0); y = (f64)(f32)-fabs(b1); break;
+    case PPC_OP_PS_SEL: x = (f64)(f32)(a0 >= 0.0 ? c0 : b0); y = (f64)(f32)(a1 >= 0.0 ? c1 : b1); break;
+    case PPC_OP_PS_MERGE00: x = (f64)(f32)a0; y = (f64)(f32)b0; break;
+    case PPC_OP_PS_MERGE01: x = (f64)(f32)a0; y = (f64)(f32)b1; break;
+    case PPC_OP_PS_MERGE10: x = (f64)(f32)a1; y = (f64)(f32)b0; break;
+    case PPC_OP_PS_MERGE11: x = (f64)(f32)a1; y = (f64)(f32)b1; break;
     default:
         return 0;
     }
-    cpu->fpr[in->rD] = x;
-    cpu->ps1[in->rD] = y;
+    if (written) {
+        cpu->fpr[in->rD] = x;
+        cpu->ps1[in->rD] = y;
+    }
     return 1;
 }
 #endif

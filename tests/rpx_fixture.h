@@ -221,6 +221,9 @@ static inline void fx_cases(Fx* f) {
     for (unsigned i = 0; i < sizeof(compare) / sizeof(*compare); ++i)
         c[n++] = FX_X(compare[i].op, (i + 1) << 2, 2, 3, compare[i].xo, 0);
     c[n++] = FX_X(63, 1, 0, 0, 583, 0);             /* mffs */
+    static const u8 fields[] = {0, 3, 5, 7};
+    for (unsigned i = 0; i < sizeof(fields); ++i)
+        c[n++] = FX_X(63, (i + 1) << 2, fields[i] << 2, 0, 64, 0); /* mcrfs */
     c[n++] = FX_X(63, 0, 0, 3, 711, 0) | 1u << 17;  /* mtfsf field 7 */
     c[n++] = FX_X(63, 30, 0, 0, 38, 0);             /* mtfsb1 */
     c[n++] = FX_X(63, 31, 0, 0, 70, 0);             /* mtfsb0 */

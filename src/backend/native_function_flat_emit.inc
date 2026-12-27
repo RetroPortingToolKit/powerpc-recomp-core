@@ -262,9 +262,17 @@ static bool emit_flat_body(FILE* out, const PPCInst* in, const NativeRegisters* 
     }
 }
 
-/* The exact results of cpu/fp_binary.h and cpu.c. */
+/* The exact results of cpu/fp_binary.h and cpu.c. x is the result, y that of the
+ * second lane. frD stays as it was when an enabled exception holds one of them. */
 static bool emit_flat_float_math(FILE* out, const PPCInst* in) {
     const unsigned d = in->rD, a = in->rA, b = in->rB, c = in->rC;
+    const bool pair = in->op >= PPC_OP_PS_ADD && in->op <= PPC_OP_PS_SEL, single = pair || fp_single(in->op);
+    const char* format = single ? "single" : "double";
+    char target[64];
+    if (single)
+        snprintf(target, sizeof(target), "f[%u].lane[1] = f[%u].lane[0]", d, d);
+    else
+        snprintf(target, sizeof(target), "f[%u].lane[0]", d);
     char sign = 0;
     switch (in->op) {
     case PPC_OP_FADDS: case PPC_OP_FADD: case PPC_OP_PS_ADD: sign = '+'; break;
@@ -273,89 +281,90 @@ static bool emit_flat_float_math(FILE* out, const PPCInst* in) {
     default: break;
     }
     if (sign) {
-        if (in->op == PPC_OP_PS_ADD || in->op == PPC_OP_PS_SUB || in->op == PPC_OP_PS_DIV)
-            fprintf(out, "    f[%u] = (DrNativeFloat){{"
-                         "dr_native_fp_single(dr_native_fp_nan(f[%u].lane[0] %c f[%u].lane[0],f[%u].lane[0],f[%u].lane[0]),fpscr),"
-                         "dr_native_fp_single(dr_native_fp_nan(f[%u].lane[1] %c f[%u].lane[1],f[%u].lane[1],f[%u].lane[1]),fpscr)}};\n",
-                    d, a, sign, b, a, b, a, sign, b, a, b);
-        else {
-            const bool single = fp_single(in->op);
-            fprintf(out, "    f[%u].lane[0] = dr_native_fp_%s(dr_native_fp_nan(f[%u].lane[0] %c f[%u].lane[0],"
-                         "f[%u].lane[0],f[%u].lane[0]),fpscr);\n",
-                    d, single ? "single" : "double", a, sign, b, a, b);
-            if (single)
-                fprintf(out, "    f[%u].lane[1] = f[%u].lane[0];\n", d, d);
-        }
+        const char* held = sign == '/' ? "dr_native_fp_divide_held" : "dr_native_fp_held";
+        const char* third[2] = {sign == '/' ? "" : pair ? "b.lane[0]," : "b,", sign == '/' ? "" : "b.lane[1],"};
+        if (pair)
+            fprintf(out, "    { const DrNativeFloat a = f[%u], b = f[%u];\n"
+                         "    const f64 x = a.lane[0] %c b.lane[0], y = a.lane[1] %c b.lane[1];\n"
+                         "    if (!(%s(x,a.lane[0],b.lane[0],%sfpscr) || %s(y,a.lane[1],b.lane[1],%sfpscr)))\n"
+                         "        f[%u] = (DrNativeFloat){{dr_native_fp_single(dr_native_fp_nan(x,a.lane[0],b.lane[0]),fpscr),"
+                         "dr_native_fp_single(dr_native_fp_nan(y,a.lane[1],b.lane[1]),fpscr)}}; }\n",
+                    a, b, sign, sign, held, third[0], held, third[1], d);
+        else
+            fprintf(out, "    { const f64 a = f[%u].lane[0], b = f[%u].lane[0], x = a %c b;\n"
+                         "    if (!%s(x,a,b,%sfpscr)) %s = dr_native_fp_%s(dr_native_fp_nan(x,a,b),fpscr); }\n",
+                    a, b, sign, held, third[0], target, format);
         return true;
     }
     switch (in->op) {
-    case PPC_OP_FMUL:
-        fprintf(out, "    f[%u].lane[0] = dr_native_fp_double(dr_native_fp_nan(f[%u].lane[0] * f[%u].lane[0],"
-                     "f[%u].lane[0],f[%u].lane[0]),fpscr);\n", d, a, c, a, c);
+    case PPC_OP_FMUL: case PPC_OP_FMULS:
+        fprintf(out, "    { const f64 a = f[%u].lane[0], c = f[%u].lane[0], x = a * %s;\n"
+                     "    if (!dr_native_fp_held(x,a,c,c,fpscr)) %s = dr_native_fp_%s(dr_native_fp_nan(x,a,c),fpscr); }\n",
+                a, c, single ? "dr_native_fp_frc(c)" : "c", target, format);
         return true;
-    case PPC_OP_FMULS:
-        fprintf(out, "    { const f64 factor = dr_native_fp_frc(f[%u].lane[0]);\n"
-                     "    f[%u].lane[1] = f[%u].lane[0] = dr_native_fp_single(dr_native_fp_nan(f[%u].lane[0] * factor,"
-                     "f[%u].lane[0],factor),fpscr); }\n", c, d, d, a, a);
+    case PPC_OP_PS_MUL: case PPC_OP_PS_MULS0: case PPC_OP_PS_MULS1:
+        fprintf(out, "    { const DrNativeFloat a = f[%u];\n"
+                     "    const f64 c = f[%u].lane[%u], k = f[%u].lane[%u], x = a.lane[0] * dr_native_fp_frc(c), y = a.lane[1] * dr_native_fp_frc(k);\n"
+                     "    if (!(dr_native_fp_held(x,a.lane[0],c,c,fpscr) || dr_native_fp_held(y,a.lane[1],k,k,fpscr)))\n"
+                     "        f[%u] = (DrNativeFloat){{dr_native_fp_single(dr_native_fp_nan(x,a.lane[0],c),fpscr),"
+                     "dr_native_fp_single(dr_native_fp_nan(y,a.lane[1],k),fpscr)}}; }\n",
+                a, c, in->op == PPC_OP_PS_MULS1, c, in->op != PPC_OP_PS_MULS0, d);
         return true;
-    case PPC_OP_PS_MUL: case PPC_OP_PS_MULS0: case PPC_OP_PS_MULS1: {
-        const unsigned first = in->op == PPC_OP_PS_MULS1, second = in->op != PPC_OP_PS_MULS0;
-        fprintf(out, "    f[%u] = (DrNativeFloat){{"
-                     "dr_native_fp_single(dr_native_fp_nan(f[%u].lane[0] * dr_native_fp_frc(f[%u].lane[%u]),f[%u].lane[0],f[%u].lane[%u]),fpscr),"
-                     "dr_native_fp_single(dr_native_fp_nan(f[%u].lane[1] * dr_native_fp_frc(f[%u].lane[%u]),f[%u].lane[1],f[%u].lane[%u]),fpscr)}};\n",
-                d, a, c, first, a, c, first, a, c, second, a, c, second);
-        return true;
-    }
     case PPC_OP_FMADDS: case PPC_OP_FMSUBS: case PPC_OP_FNMADDS: case PPC_OP_FNMSUBS:
     case PPC_OP_FMADD: case PPC_OP_FMSUB: case PPC_OP_FNMADD: case PPC_OP_FNMSUB:
     case PPC_OP_PS_MADD: case PPC_OP_PS_MSUB: case PPC_OP_PS_NMADD: case PPC_OP_PS_NMSUB:
     case PPC_OP_PS_MADDS0: case PPC_OP_PS_MADDS1: {
-        const bool pair = in->op >= PPC_OP_PS_ADD && in->op <= PPC_OP_PS_SEL;
         const bool subtract = in->op == PPC_OP_FMSUBS || in->op == PPC_OP_FNMSUBS || in->op == PPC_OP_FMSUB ||
                               in->op == PPC_OP_FNMSUB || in->op == PPC_OP_PS_MSUB || in->op == PPC_OP_PS_NMSUB;
         const bool negate = in->op == PPC_OP_FNMADDS || in->op == PPC_OP_FNMSUBS || in->op == PPC_OP_FNMADD ||
                             in->op == PPC_OP_FNMSUB || in->op == PPC_OP_PS_NMADD || in->op == PPC_OP_PS_NMSUB;
-        const bool single = pair || fp_single(in->op);
-        if (pair) {
-            const unsigned first = in->op == PPC_OP_PS_MADDS1, second = in->op != PPC_OP_PS_MADDS0;
-            fprintf(out, "    f[%u] = (DrNativeFloat){{"
-                         "dr_native_fp_madd(f[%u].lane[0],f[%u].lane[%u],f[%u].lane[0],true,%u,%u,fpscr),"
-                         "dr_native_fp_madd(f[%u].lane[1],f[%u].lane[%u],f[%u].lane[1],true,%u,%u,fpscr)}};\n",
-                    d, a, c, first, b, subtract, negate, a, c, second, b, subtract, negate);
-        } else {
-            fprintf(out, "    f[%u].lane[0] = dr_native_fp_madd(f[%u].lane[0],f[%u].lane[0],f[%u].lane[0],%s,%u,%u,fpscr);\n",
-                    d, a, c, b, single ? "true" : "false", subtract, negate);
-            if (single)
-                fprintf(out, "    f[%u].lane[1] = f[%u].lane[0];\n", d, d);
-        }
+        if (pair)
+            fprintf(out, "    { const DrNativeFloat a = f[%u], b = f[%u];\n"
+                         "    const f64 c = f[%u].lane[%u], k = f[%u].lane[%u];\n"
+                         "    const f64 x = dr_native_fp_madd(a.lane[0],c,b.lane[0],true,%u,%u,fpscr), y = dr_native_fp_madd(a.lane[1],k,b.lane[1],true,%u,%u,fpscr);\n"
+                         "    if (!(dr_native_fp_held(x,a.lane[0],b.lane[0],c,fpscr) || dr_native_fp_held(y,a.lane[1],b.lane[1],k,fpscr)))\n"
+                         "        f[%u] = (DrNativeFloat){{x,y}}; }\n",
+                    a, b, c, in->op == PPC_OP_PS_MADDS1, c, in->op != PPC_OP_PS_MADDS0, subtract, negate, subtract, negate, d);
+        else
+            fprintf(out, "    { const f64 a = f[%u].lane[0], c = f[%u].lane[0], b = f[%u].lane[0], x = dr_native_fp_madd(a,c,b,%s,%u,%u,fpscr);\n"
+                         "    if (!dr_native_fp_held(x,a,b,c,fpscr)) %s = x; }\n",
+                    a, c, b, single ? "true" : "false", subtract, negate, target);
         return true;
     }
     case PPC_OP_FRSP:
-        fprintf(out, "    f[%u].lane[1] = f[%u].lane[0] = dr_native_fp_single(f[%u].lane[0],fpscr);\n", d, d, b);
+        fprintf(out, "    { const f64 b = f[%u].lane[0];\n"
+                     "    if (!dr_native_fp_held(b,b,b,b,fpscr)) %s = dr_native_fp_single(b,fpscr); }\n", b, target);
         return true;
     case PPC_OP_FRES:
-        fprintf(out, "    f[%u].lane[1] = f[%u].lane[0] = ppc_approx_reciprocal(f[%u].lane[0]);\n", d, d, b);
+        fprintf(out, "    { const f64 b = f[%u].lane[0];\n"
+                     "    if (!dr_native_fp_estimate_held(b,false,fpscr)) f[%u].lane[1] = f[%u].lane[0] = ppc_approx_reciprocal(b); }\n", b, d, d);
         return true;
     case PPC_OP_FRSQRTE:
-        fprintf(out, "    f[%u].lane[0] = ppc_approx_rsqrt(f[%u].lane[0]);\n", d, b);
+        fprintf(out, "    { const f64 b = f[%u].lane[0];\n"
+                     "    if (!dr_native_fp_estimate_held(b,true,fpscr)) f[%u].lane[0] = ppc_approx_rsqrt(b); }\n", b, d);
         return true;
     case PPC_OP_PS_RES: case PPC_OP_PS_RSQRTE: {
-        const char* estimate = in->op == PPC_OP_PS_RES ? "ppc_approx_reciprocal" : "ppc_approx_rsqrt";
-        fprintf(out, "    f[%u] = (DrNativeFloat){{%s(f[%u].lane[0]),%s(f[%u].lane[1])}};\n",
-                d, estimate, b, estimate, b);
+        const bool root = in->op == PPC_OP_PS_RSQRTE;
+        const char* estimate = root ? "ppc_approx_rsqrt" : "ppc_approx_reciprocal";
+        fprintf(out, "    { const DrNativeFloat b = f[%u];\n"
+                     "    if (!(dr_native_fp_estimate_held(b.lane[0],%u,fpscr) || dr_native_fp_estimate_held(b.lane[1],%u,fpscr)))\n"
+                     "        f[%u] = (DrNativeFloat){{%s(b.lane[0]),%s(b.lane[1])}}; }\n",
+                b, root, root, d, estimate, estimate);
         return true;
     }
-    case PPC_OP_FCTIW: case PPC_OP_FCTIWZ:
-        fprintf(out, "    f[%u].lane[0] = dr_native_fp_to_integer(f[%u].lane[0],%s);\n",
-                d, b, in->op == PPC_OP_FCTIWZ ? "1u" : "fpscr & 3u");
+    case PPC_OP_FCTIW: case PPC_OP_FCTIWZ: {
+        const char* mode = in->op == PPC_OP_FCTIWZ ? "1u" : "fpscr & 3u";
+        fprintf(out, "    { const f64 b = f[%u].lane[0];\n"
+                     "    if (!dr_native_fp_conversion_held(b,%s,fpscr)) f[%u].lane[0] = dr_native_fp_to_integer(b,%s); }\n", b, mode, d, mode);
         return true;
+    }
     case PPC_OP_PS_SUM0: case PPC_OP_PS_SUM1: {
-        const unsigned lane = in->op == PPC_OP_PS_SUM1;
-        char sum[160], kept[32];
-        snprintf(sum, sizeof(sum), "dr_native_fp_single(dr_native_fp_nan(f[%u].lane[0] + f[%u].lane[1],f[%u].lane[0],f[%u].lane[1]),fpscr)",
-                 a, b, a, b);
-        snprintf(kept, sizeof(kept), "f[%u].lane[%u]", c, 1u - lane);
-        fprintf(out, "    f[%u] = (DrNativeFloat){{%s,%s}};\n", d, lane ? kept : sum, lane ? sum : kept);
+        const bool second = in->op == PPC_OP_PS_SUM1;
+        fprintf(out, "    { const f64 a = f[%u].lane[0], b = f[%u].lane[1], c = f[%u].lane[%u], x = a + b;\n"
+                     "    if (!dr_native_fp_held(x,a,b,b,fpscr)) {\n"
+                     "        const f64 sum = dr_native_fp_single(dr_native_fp_nan(x,a,b),fpscr);\n"
+                     "        f[%u] = (DrNativeFloat){{%s}};\n    } }\n",
+                a, b, c, !second, d, second ? "c,sum" : "sum,c");
         return true;
     }
     default:

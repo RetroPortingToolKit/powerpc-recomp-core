@@ -123,15 +123,15 @@ int main(void) {
         {0xffffffffffffffffull, 0}, {0x7ff4000012345678ull, 0x7ffc000000000000ull}};
     for (u32 i = 0; i < sizeof(nans) / sizeof(*nans); ++i) {
         static const char* const names[] = {"fmuls", "fmadds", "ps_mul ps0", "ps_mul ps1"};
-        f64 nan, shared, results[4];
-        memcpy(&nan, &nans[i].nan, sizeof(nan));
+        f64 operand, shared, results[4];
+        memcpy(&operand, &nans[i].nan, sizeof(operand));
         memcpy(&shared, &nans[i].shared, sizeof(shared));
         cpu.fpscr = 0;
         cpu.fpr[2] = cpu.ps1[2] = 1.0;
-        cpu.fpr[3] = cpu.ps1[3] = nan;
+        cpu.fpr[3] = cpu.ps1[3] = operand;
         ppc_fmuls(&cpu, 1, 2, 3);
         results[0] = cpu.fpr[1];
-        CHECK(ppc_fma(&cpu, 1.0, nan, -0.0, true, false, false, &results[1]), "fmadds of NaN %u wrote nothing", i);
+        CHECK(ppc_fma(&cpu, 1.0, operand, -0.0, true, false, false, &results[1]), "fmadds of NaN %u wrote nothing", i);
         ppc_ps_mul_op(&cpu, 1, 2, 3);
         results[2] = cpu.fpr[1];
         results[3] = cpu.ps1[1];
@@ -141,12 +141,25 @@ int main(void) {
 #else
             const bool keeps = k >= 2 || isnan(shared);
 #endif
-            const f64 expected = keeps ? nan : shared;
+            const f64 expected = keeps ? operand : shared;
             CHECK(isnan(results[k]) == isnan(expected) && (isnan(expected) || results[k] == expected) &&
                       !signbit(results[k]) == !signbit(expected),
                   "%s of NaN %u is %g, not %g", names[k], i, results[k], expected);
         }
     }
+
+    /* Infinity over zero, with ZE: a division by zero for GameCube and Wii as they
+     * are, which leaves the target; an ordinary infinity with the option. */
+    cpu.fpscr = 0x10u;
+    cpu.fpr[1] = 7.0;
+    cpu.fpr[2] = (f64)INFINITY;
+    cpu.fpr[3] = 0.0;
+    ppc_fdivs(&cpu, 1, 2, 3);
+#if defined(DR_CPU_EXACT_FUSED) && DR_CPU_EXACT_FUSED
+    CHECK(isinf(cpu.fpr[1]) && !(cpu.fpscr & 0x04000000u), "infinity over zero is %g, FPSCR %08X", cpu.fpr[1], cpu.fpscr);
+#else
+    CHECK(cpu.fpr[1] == 7.0 && (cpu.fpscr & 0x04000000u), "infinity over zero is %g, FPSCR %08X", cpu.fpr[1], cpu.fpscr);
+#endif
 
     cpu.fpscr = 0;
     cpu.fpr[2] = 3.0;

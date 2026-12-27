@@ -24,8 +24,14 @@ f64 dr_fp_fused(f64 a, f64 c, f64 b, bool single, bool flush);
 /* What dr_fp_fused does without fused hardware. */
 f64 dr_fp_fused_portable(f64 a, f64 c, f64 b, bool single, bool flush);
 
-/* Has dr_fp_fused go that way too, to compare the two. */
+/* Has every fused operation go that way, those of code from function-native-rpx
+ * included, to compare the two. To be set before any of them runs. A factor of
+ * zero and an operand that is not finite leave nothing to compute with integers:
+ * the host adds, and rounds b to a single, either way. */
 void dr_fp_fused_use_portable(bool only);
+
+/* 1 after dr_fp_fused_use_portable(true), else 0. Compiled code reads it. */
+extern u64 dr_fp_fused_only_integers;
 
 /* frC of a single-precision multiply: 25 significant bits, half away from zero,
  * also for a subnormal double. NaNs stay as they are. */

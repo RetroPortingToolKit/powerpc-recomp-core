@@ -56,7 +56,7 @@ static bool wide_bit(const Wide* x, int bit) {
     return bit >= 0 && (x->word[bit / 64] >> (bit % 64) & 1u);
 }
 
-static u64 significand(f64 value, int* exponent) {
+static u64 exact_significand(f64 value, int* exponent) {
     const u64 bits = dr_native_float64_bits(value), fraction = bits & 0x000fffffffffffffull;
     const int field = (int)(bits >> 52 & 0x7ffu);
     *exponent = (field ? field : 1) - 1075;
@@ -65,7 +65,7 @@ static u64 significand(f64 value, int* exponent) {
 
 /* frC of a single-precision multiply: 25 significant bits, half away from zero. */
 static u64 factor_significand(f64 value, int* exponent) {
-    u64 m = significand(value, exponent), top = 1ull << 52;
+    u64 m = exact_significand(value, exponent), top = 1ull << 52;
     if (!m)
         return 0;
     while (!(m & top))
@@ -130,8 +130,8 @@ static f64 reference_madd(f64 a, f64 c, f64 b, bool single, bool subtract, bool 
     } else {
         Wide product = {{0}}, other = {{0}};
         int ea, ec, eb;
-        const u64 ma = significand(a, &ea), mb = significand(b, &eb);
-        const u64 mc = single ? factor_significand(c, &ec) : significand(c, &ec);
+        const u64 ma = exact_significand(a, &ea), mb = exact_significand(b, &eb);
+        const u64 mc = single ? factor_significand(c, &ec) : exact_significand(c, &ec);
         for (unsigned i = 0; i < 4; ++i)
             wide_add(&product, (u64)(u32)(ma >> (i & 1u) * 32u) * (u32)(mc >> (i >> 1) * 32u),
                      ea + ec + 32 * (int)((i & 1u) + (i >> 1)));
@@ -219,11 +219,15 @@ static void check(f64 a, f64 c, f64 b) {
         const f64 exact = reference_madd(a, c, b, single, subtract, flush);
         const f64 expected = negate && !isnan(exact) ? -exact : exact;
         const f64 result = dr_native_fp_madd(a, c, b, single, subtract, negate, flush ? DR_NATIVE_FPSCR_NI : 0u);
+        /* The same operation of compiled code with every sum left to the integers. */
+        dr_fp_fused_use_portable(true);
+        const f64 switched = dr_native_fp_madd(a, c, b, single, subtract, negate, flush ? DR_NATIVE_FPSCR_NI : 0u);
+        dr_fp_fused_use_portable(false);
         ++cases;
-        if (!same(result, expected) && failures++ < 20u)
-            fprintf(stderr, "%s%s%s NI %u a=%016llx c=%016llx b=%016llx: %016llx, not %016llx\n",
+        if ((!same(result, expected) || !same(switched, expected)) && failures++ < 20u)
+            fprintf(stderr, "%s%s%s NI %u a=%016llx c=%016llx b=%016llx: %016llx, by integers %016llx, not %016llx\n",
                     negate ? "fn" : "f", subtract ? "msub" : "madd", single ? "s" : "", flush,
-                    shown(a), shown(c), shown(b), shown(result), shown(expected));
+                    shown(a), shown(c), shown(b), shown(result), shown(switched), shown(expected));
         /* The two ways to compute it, bit for bit, whatever this host has. A NaN
          * is chosen by the caller. */
         const f64 addend = subtract ? -b : b;
@@ -279,6 +283,29 @@ static void check_table(void) {
         fputs("non-IEEE mode\n", stderr);
 }
 
+/* Results that an enabled exception keeps out of the target register. */
+static void check_held(void) {
+    const u32 ve = DR_NATIVE_FPSCR_VE, ze = DR_NATIVE_FPSCR_ZE;
+    const f64 inf = HUGE_VAL, quiet = dr_native_float64(0x7ff8000000000001ull), signalling = dr_native_float64(0x7ff4000000000000ull);
+    const struct { bool held, expected; } rows[] = {
+        {dr_native_fp_held(quiet, inf, -inf, -inf, ve), true}, {dr_native_fp_held(quiet, inf, -inf, -inf, ze), false},
+        {dr_native_fp_held(quiet, quiet, 1.0, 1.0, ve), false}, {dr_native_fp_held(quiet, quiet, 1.0, signalling, ve), true},
+        {dr_native_fp_held(inf, inf, 1.0, 1.0, ve | ze), false},
+        {dr_native_fp_divide_held(inf, 1.0, 0.0, ze), true}, {dr_native_fp_divide_held(-inf, 1.0, -0.0, ze), true},
+        {dr_native_fp_divide_held(inf, 1.0, 0.0, ve), false}, {dr_native_fp_divide_held(inf, inf, 0.0, ze), false},
+        {dr_native_fp_divide_held(quiet, 0.0, 0.0, ze), false}, {dr_native_fp_divide_held(quiet, 0.0, 0.0, ve), true},
+        {dr_native_fp_estimate_held(-0.0, false, ze), true}, {dr_native_fp_estimate_held(0.0, true, ve), false},
+        {dr_native_fp_estimate_held(-1.0, true, ve), true}, {dr_native_fp_estimate_held(-1.0, false, ve | ze), false},
+        {dr_native_fp_estimate_held(signalling, false, ve), true}, {dr_native_fp_estimate_held(quiet, true, ve), false},
+        {dr_native_fp_conversion_held(2147483647.0, 0, ve), false}, {dr_native_fp_conversion_held(2147483647.5, 0, ve), true},
+        {dr_native_fp_conversion_held(2147483647.5, 1, ve), false}, {dr_native_fp_conversion_held(-2147483648.5, 3, ve), true},
+        {dr_native_fp_conversion_held(quiet, 0, ve), true}, {dr_native_fp_conversion_held(quiet, 0, ze), false},
+    };
+    for (unsigned i = 0; i < COUNT(rows); ++i)
+        if (rows[i].held != rows[i].expected && failures++ < 20u)
+            fprintf(stderr, "enabled exceptions, row %u\n", i);
+}
+
 static void check_others(f64 a, f64 b) {
     const u32 cr = (u32)next_random();
     for (unsigned field = 0; field < 8u; ++field)
@@ -296,6 +323,7 @@ int main(void) {
     enum { SIGNED = 2 * COUNT(edges) };
     f64 value[SIGNED];
     check_table();
+    check_held();
     for (unsigned i = 0; i < SIGNED; ++i)
         value[i] = dr_native_float64(edges[i / 2u] | (u64)(i & 1u) << 63);
     for (unsigned a = 0; a < SIGNED; ++a)
