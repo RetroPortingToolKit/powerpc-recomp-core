@@ -30,6 +30,7 @@ typedef struct {
     u8 wait_target_register;
     /* Omit per-instruction continuation state (ABI 4 bookkeeping). */
     bool lean;
+    bool guarded_addresses;
 } DrNativeEmission;
 
 /* Emit one host function. The caller writes the ABI include and supplies

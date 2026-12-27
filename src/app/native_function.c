@@ -104,8 +104,19 @@ static bool verify_thread_hooks(const DOLFile* dol,const DrNativeSymbols* symbol
     const u8* compare=dol_code(dol,&resumed);
     /* The selected caller tests the twice-returning SDK call's r3 result.
      * The normal SDK exit returns zero in r3 before its architectural return. */
-    return body && compare && read_word(compare)==0x28030000u &&
-        read_word(body+callee->size-8u)==0x38600000u &&
+    if(!body || !compare)return false;
+    if(read_word(compare)!=0x28030000u) {
+        /* cmpwi r3,0 has the same CR0.EQ result as cmplwi r3,0. Admit
+         * only an immediately adjacent beq/bne on that bit in this body.
+         * Exact encodings exclude other widths, registers and CR fields. */
+        const DrNativeSymbol branch={.address=save.address+8u,.size=4};
+        const u8* next=dol_code(dol,&branch);
+        if(read_word(compare)!=0x2c030000u || !next ||
+           dr_native_function_containing(symbols,branch.address)!=caller)return false;
+        const u32 test=read_word(next)&0xffff0003u;
+        if(test!=0x41820000u && test!=0x40820000u)return false;
+    }
+    return read_word(body+callee->size-8u)==0x38600000u &&
         read_word(body+callee->size-4u)==0x4e800020u;
 }
 
@@ -226,11 +237,17 @@ static size_t lower_target(const u32* targets, size_t count, u32 address) {
 }
 
 bool dr_native_lean_bodies;
+static bool guarded_addresses;
 
 /* Remove the generator-wide options before the positional hook arguments. */
 bool dr_native_take_options(int* argc,char** argv) {
     int kept=2;
     for(int i=2;i<*argc;++i) {
+        if(!strcmp(argv[i],"--guarded-addresses") && !strcmp(argv[1],"function-native")) {
+            dr_native_lean_bodies=true;
+            guarded_addresses=true;
+            continue;
+        }
         if(!strcmp(argv[i],"--no-instruction-state")) {
             dr_native_lean_bodies=true;
             continue;
@@ -280,7 +297,7 @@ static bool emit_function(FILE* out, const DOLFile* dol, const DrNativeSymbols* 
         .thp_call_site=hooks->thp_call_site,
         .thp_length_register=hooks->thp_length_register,
         .wait_target_register=hooks->wait_target_register,
-        .lean=dr_native_lean_bodies,
+        .lean=dr_native_lean_bodies,.guarded_addresses=guarded_addresses,
     };
     return dr_emit_native_function_bytes(out,symbols,symbol,code,&emission);
 }
@@ -382,6 +399,7 @@ static bool emit_dol(const DOLFile* dol, const DrNativeSymbols* symbols, const c
         write_code_identity(catalog, dol);
         fputs(")\n", manifest);
         fprintf(manifest,"set(DR_NATIVE_FUNCTION_ABI %u)\n",DR_NATIVE_FUNCTION_ABI_VERSION);
+        fprintf(manifest,"set(DR_NATIVE_GUARDED_ADDRESSES %s)\n",guarded_addresses ? "ON" : "OFF");
         fprintf(manifest,"set(DR_NATIVE_INSTRUCTION_STATE %s)\n",dr_native_lean_bodies ? "OFF" : "ON");
         if(hooks->thp_call_site)
             fprintf(manifest,"set(DR_NATIVE_THP_SOURCE \"${CMAKE_CURRENT_LIST_DIR}/native_%04u.c\")\n",thp_shard);
@@ -423,11 +441,11 @@ int dr_native_function_main(int argc, char** argv) {
         return 1;
     if (argc!=5 && argc!=6 && argc!=8 && argc!=11 && argc!=13 && argc!=14 && argc!=15 && argc!=18) {
         fprintf(stderr,"usage: %s function-native DOL DTK_SYMBOLS OUTPUT_DIRECTORY"
-                       " [--no-instruction-state] [OBSERVED_ENTRY [REL_LINK REL_UNLINK [WAIT_ENTRY WAIT_DIGEST CLOCK_DIGEST [THREAD_SAVE THREAD_RFI [DISPLAY_ENTRY [OVERLAY_ENTRY [THP_CALL_SITE THP_TARGET THP_LENGTH_GPR]]]]]]]\n",argv[0]);
+                       " [--no-instruction-state|--guarded-addresses] [OBSERVED_ENTRY [REL_LINK REL_UNLINK [WAIT_ENTRY WAIT_DIGEST CLOCK_DIGEST [THREAD_SAVE THREAD_RFI [DISPLAY_ENTRY [OVERLAY_ENTRY [THP_CALL_SITE THP_TARGET THP_LENGTH_GPR]]]]]]]\n",argv[0]);
         return 1;
     }
     NativeHooks hooks={0};
-    if(argc>=6 && !parse_hook(argv[5],&hooks.observed))return 1;
+    if(argc>=6 && strcmp(argv[5],"0") && !parse_hook(argv[5],&hooks.observed))return 1;
     /* Static titles may have no REL loader but still need the independent
      * thread-continuation bindings later in this positional interface. */
     const bool omit_rel=argc>=8 && strcmp(argv[6],"0")==0 && strcmp(argv[7],"0")==0;

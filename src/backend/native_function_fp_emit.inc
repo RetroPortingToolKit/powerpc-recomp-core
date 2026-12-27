@@ -33,24 +33,55 @@ static const u16 fp_memory[PPC_OP_COUNT]={
 static void emit_fp_memory(FILE* out,const PPCInst* in,bool checked,unsigned flags,const char* immediate,const NativeRegisters* regs) {
     const bool store=(flags&MEM_STORE)!=0;
     emit_address(out,in,flags,immediate);
-    if (flags&FP_QUANT) {
+    /* A conservative pair extent may reject an edge hit, but a retry
+     * can never observe only the first half of a guest operation. */
+    const bool admitted=regs->guarded_addresses && (checked || regs->in_window);
+    if(admitted)emit_address_guard(out,in,regs,"ea",(flags&(FP_DOUBLE|FP_QUANT))?8u:4u,store);
+    if ((flags&FP_QUANT) && regs->window_float) {
+        /* The region admission proved float mode and word alignment,
+         * including both source and destination GQR halves when needed. */
+        if(store)
+            fprintf(out,"    dr_native_cell_quant_store(cpu,cell,ea,0u,%u,4u,work,f[%u]);\n",in->w,in->rS);
+        else
+            fprintf(out,"    f[%u]=dr_native_cell_quant_load(cpu,cell,ea,0u,%u,4u,work);\n",in->rD,in->w);
+    } else if (flags&FP_QUANT) {
         /* Reject before any read/write: the shared interpreter owns the
          * guest program/alignment exception, with the complete live bank. */
         fprintf(out,"    const u32 quant_type=(cpu->gqr[%u] >> %uu) & 7u;\n",in->i,store?0u:16u);
         fputs("    if ((quant_type>0u && quant_type<4u) || (!quant_type && (ea&3u))) {\n",out);
         emit_fault(out,in,regs);
         fputs("    }\n",out);
-        if (store)
+        if(admitted) {
+            fprintf(out,"    const u32 half = cpu->gqr[%u] >> %uu;\n"
+                        "    const unsigned bytes = !quant_type ? 4u : (quant_type & 1u)+1u;\n",
+                    in->i,store?0u:16u);
+            if(store)
+                fprintf(out,"    dr_native_cell_quant_store(cpu,cell,ea,half,%u,bytes,work,f[%u]);\n",
+                        in->w,in->rS);
+            else
+                fprintf(out,"    f[%u]=dr_native_cell_quant_load(cpu,cell,ea,half,%u,bytes,work);\n",
+                        in->rD,in->w);
+        } else if (store)
             fprintf(out,"    dr_native_quant_store(cpu,mem,DR_NATIVE_GUEST_PC(0x%08Xu),ea,cpu->gqr[%u],%u,%s,f[%u]);\n",
                     in->address,in->i,in->w,timing_arguments(checked),in->rS);
         else
             fprintf(out,"    f[%u] = dr_native_quant_load(cpu,mem,DR_NATIVE_GUEST_PC(0x%08Xu),ea,cpu->gqr[%u],%u,%s);\n",
                     in->rD,in->address,in->i,in->w,timing_arguments(checked));
     } else if (flags&FP_DOUBLE) {
-        if (store)
+        if(admitted && store)
+            fprintf(out,"    dr_native_cell_store_double(cpu,cell,ea,0,f[%u].lane[0],work);\n",in->rS);
+        else if(admitted)
+            fprintf(out,"    f[%u].lane[0]=dr_native_cell_load_double(cpu,cell,ea,0,work);\n",in->rD);
+        else if (store)
             fprintf(out,"    dr_native_store_double(cpu,mem,ea,f[%u].lane[0],%s);\n",in->rS,timing_arguments(checked));
         else
             fprintf(out,"    f[%u].lane[0] = dr_native_load_double(cpu,mem,ea,%s);\n",in->rD,timing_arguments(checked));
+    } else if(admitted && store) {
+        fprintf(out,"    dr_native_cell_write(cpu,cell,ea,0,4,%s(f[%u].lane[0]),work);\n",
+                flags&FP_INTEGER ? "(u32)dr_native_float64_bits" : "dr_native_float32_bits",in->rS);
+    } else if(admitted) {
+        fprintf(out,"    f[%u].lane[1]=f[%u].lane[0]=dr_native_float32(dr_native_cell_read(cpu,cell,ea,0,4,work));\n",
+                in->rD,in->rD);
     } else if (store) {
         fprintf(out,"    dr_native_memory_write(cpu,mem,ea,4,%s(f[%u].lane[0]),%s);\n",
                 flags&FP_INTEGER ? "(u32)dr_native_float64_bits" : "dr_native_float32_bits",in->rS,timing_arguments(checked));

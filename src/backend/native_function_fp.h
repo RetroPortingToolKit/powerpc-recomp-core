@@ -33,7 +33,7 @@ static inline u64 dr_native_float64_bits(f64 value) {
 static inline f64 dr_native_load_double(DrNativeCpu* cpu, const u8* mem, u32 ea, bool checked, u64 work) {
     /* Only coalesce ordinary, same-page storage. Devices and tagged pages
      * can observe the first word before the second is even addressed. */
-    const u8* cell=checked ? dr_native_scalar_cell(cpu,ea,8) : mem+ea;
+    const u8* cell=checked ? dr_native_scalar_cell(cpu,ea,8) : mem+dr_native_raw_offset(ea);
     if(cell) {
         const u64 hi=dr_native_read_be(cell,4);
         return dr_native_float64((hi<<32)|dr_native_read_be(cell+4,4));
@@ -46,7 +46,7 @@ static inline f64 dr_native_load_double(DrNativeCpu* cpu, const u8* mem, u32 ea,
 static inline void dr_native_store_double(DrNativeCpu* cpu, u8* mem, u32 ea,
                                           f64 value, bool checked, u64 work) {
     const u64 bits=dr_native_float64_bits(value);
-    u8* cell=!checked ? mem+ea : cpu->direct_stores ? dr_native_scalar_cell(cpu,ea,8) : NULL;
+    u8* cell=!checked ? mem+dr_native_raw_offset(ea) : cpu->direct_stores ? dr_native_scalar_cell(cpu,ea,8) : NULL;
     if(cell) {
         dr_native_write_be(cell,4,(u32)(bits>>32));
         dr_native_write_be(cell+4,4,(u32)bits);
@@ -75,10 +75,10 @@ static inline f64 dr_native_quant_factor(int exponent) {
     return dr_native_float64((u64)(1023+exponent)<<52);
 }
 
-static inline f64 dr_native_quant_read_value(DrNativeCpu* cpu, const u8* mem, u32 ea,
-                                             unsigned bytes, u32 gqr, bool checked, u64 work) {
-    const u32 raw=checked ? dr_native_checked_read_kind(cpu,ea,bytes,work,true)
-                          : dr_native_read_be(mem+ea,bytes);
+/* A resolved cell is already a host pointer, whether it came from a
+ * mapped EA, a linear stack span, MEM2 or a tagged-page check. Translate
+ * guest addresses only when obtaining the cell, never for lane offsets. */
+static inline f64 dr_native_quant_decode(u32 raw,u32 gqr) {
     const unsigned kind=gqr&7u;
     if (!kind)
         return dr_native_float32(raw);
@@ -90,19 +90,19 @@ static inline DrNativeFloat dr_native_quant_load(DrNativeCpu* cpu, const u8* mem
                                                  u32 pc, u32 ea, u32 gqr, bool one, bool checked, u64 work) {
     const u32 half=gqr>>16;
     const unsigned bytes=dr_native_quant_bytes(cpu,pc,half,ea);
-    const u8* cell=checked ? dr_native_scalar_cell(cpu,ea,one?bytes:2*bytes) : mem+ea;
+    const u8* cell=checked ? dr_native_scalar_cell(cpu,ea,one?bytes:2*bytes) : mem+dr_native_raw_offset(ea);
     if(cell) {
         if(bytes==4) {
             const f64 a=dr_native_float32(dr_native_read_be(cell,4));
             const f64 b=one ? 1.0 : dr_native_float32(dr_native_read_be(cell+4,4));
             return (DrNativeFloat){{a,b}};
         }
-        const f64 a=dr_native_quant_read_value(cpu,cell,0,bytes,half,false,work);
-        const f64 b=one ? 1.0 : dr_native_quant_read_value(cpu,cell,bytes,bytes,half,false,work);
+        const f64 a=dr_native_quant_decode(dr_native_read_be(cell,bytes),half);
+        const f64 b=one ? 1.0 : dr_native_quant_decode(dr_native_read_be(cell+bytes,bytes),half);
         return (DrNativeFloat){{a,b}};
     }
-    const f64 first=dr_native_quant_read_value(cpu,mem,ea,bytes,half,checked,work);
-    const f64 second=one ? 1.0 : dr_native_quant_read_value(cpu,mem,ea+bytes,bytes,half,checked,work);
+    const f64 first=dr_native_quant_decode(dr_native_checked_read_kind(cpu,ea,bytes,work,true),half);
+    const f64 second=one ? 1.0 : dr_native_quant_decode(dr_native_checked_read_kind(cpu,ea+bytes,bytes,work,true),half);
     return (DrNativeFloat){{first,second}};
 }
 
@@ -124,10 +124,48 @@ static inline u32 dr_native_quant_encode(f64 value, unsigned bytes, u32 half) {
     return (u32)(s32)scaled;
 }
 
+#if DR_NATIVE_GUARDED_ADDRESSES
+/* A cell already names the first byte of this guest operand. Keep the
+ * lane order of the bus path and use the same conversion in both cases.
+ * The generator checks the quantization type and alignment up front. */
+static inline f64 dr_native_cell_load_double(DrNativeCpu* cpu,const u8* cell,u32 ea,
+                                             u32 offset,u64 work) {
+    const u64 upper=dr_native_cell_read(cpu,cell,ea,offset,4,work);
+    const u32 lower=dr_native_cell_read(cpu,cell,ea,offset+4,4,work);
+    return dr_native_float64((upper<<32)|lower);
+}
+static inline void dr_native_cell_store_double(DrNativeCpu* cpu,u8* cell,u32 ea,
+                                               u32 offset,f64 value,u64 work) {
+    const u64 bits=dr_native_float64_bits(value);
+    dr_native_cell_write(cpu,cell,ea,offset,4,(u32)(bits>>32),work);
+    dr_native_cell_write(cpu,cell,ea,offset+4,4,(u32)bits,work);
+}
+static inline DrNativeFloat dr_native_cell_quant_load(DrNativeCpu* cpu,const u8* cell,
+        u32 ea,u32 half,bool one,unsigned bytes,u64 work) {
+    if(!cell && cpu->quant_device && (ea&~0x40000000u)-0x80000000u>=cpu->mem1_size)
+        *cpu->quant_device+=one ? 1 : 2;
+    const u32 a=dr_native_cell_read(cpu,cell,ea,0,bytes,work);
+    DrNativeFloat value={{dr_native_quant_decode(a,half),1.0}};
+    if(!one) {
+        const u32 b=dr_native_cell_read(cpu,cell,ea,bytes,bytes,work);
+        value.lane[1]=dr_native_quant_decode(b,half);
+    }
+    return value;
+}
+static inline void dr_native_cell_quant_store(DrNativeCpu* cpu,u8* cell,u32 ea,u32 half,
+        bool one,unsigned bytes,u64 work,DrNativeFloat source) {
+    if(!cell && cpu->quant_device && (ea&~0x40000000u)-0x80000000u>=cpu->mem1_size)
+        *cpu->quant_device+=one ? 1 : 2;
+    dr_native_cell_write(cpu,cell,ea,0,bytes,dr_native_quant_encode(source.lane[0],bytes,half),work);
+    if(!one)
+        dr_native_cell_write(cpu,cell,ea,bytes,bytes,dr_native_quant_encode(source.lane[1],bytes,half),work);
+}
+#endif
+
 static inline void dr_native_quant_store(DrNativeCpu* cpu, u8* mem, u32 pc, u32 ea,
                                          u32 gqr, bool one, bool checked, u64 work, DrNativeFloat source) {
     const unsigned bytes=dr_native_quant_bytes(cpu,pc,gqr,ea);
-    u8* cell=!checked ? mem+ea : cpu->direct_stores
+    u8* cell=!checked ? mem+dr_native_raw_offset(ea) : cpu->direct_stores
         ? dr_native_scalar_cell(cpu,ea,one?bytes:2*bytes) : NULL;
     if(cell) {
         if(bytes==4) {
@@ -142,7 +180,7 @@ static inline void dr_native_quant_store(DrNativeCpu* cpu, u8* mem, u32 pc, u32 
     for(unsigned i=0;i<(one?1u:2u);++i) {
         const u32 value=dr_native_quant_encode(source.lane[i],bytes,gqr);
         if(checked)dr_native_checked_write_kind(cpu,ea+i*bytes,bytes,value,work,true);
-        else dr_native_write_be(mem+ea+i*bytes,bytes,value);
+        else dr_native_write_be(mem+dr_native_raw_offset(ea)+i*bytes,bytes,value);
     }
 }
 
