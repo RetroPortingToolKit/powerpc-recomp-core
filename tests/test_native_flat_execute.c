@@ -39,21 +39,12 @@ static void guest_write(u32 address, unsigned long long value, unsigned size) {
 #include "native_module.h"
 #include "frontend/decoder.h"
 #include "backend/ppc_cycles.h"
-#include "cpu/fp_fused.h"
-/* As a core built with DOLRECOMP_EXACT_FUSED has it. */
-static bool exact_fma(CPUState* cpu, f64 a, f64 c, f64 b, bool single, bool subtract, bool negative, f64* output) {
-    if (!ppc_fma(cpu, a, c, b, single, subtract, negative, output))
-        return false;
-    if (!isnan(*output)) {
-        const f64 value = dr_fp_fused(a, c, subtract ? -b : b, single, (cpu->fpscr & DR_NATIVE_FPSCR_NI) != 0);
-        *output = negative ? -value : value;
-    }
-    return true;
-}
-#define ppc_fma exact_fma
+/* Compiled code has the results of a core built with DOLRECOMP_EXACT_FUSED. */
+#if !defined(DR_CPU_EXACT_FUSED) || !DR_CPU_EXACT_FUSED
+#error "Link dr_cpu_exact"
+#endif
 #define DR_INTERPRETER_EXACT_FLOAT
 #include <powerpc/interpreter.inc>
-#undef ppc_fma
 #include "rpx_fixture.h"
 #include "integer_reference.h"
 #include "frontend/container/rpx_module.h"
@@ -1114,7 +1105,7 @@ int main(int argc, char** argv) {
         fprintf(stderr, "cannot reserve the guest window\n");
         return 1;
     }
-    CHECK(module->abi == 2u && module->abi == DR_NATIVE_FLAT_ABI_VERSION && module->entry == fx.main && !strcmp(module->name, "fixture"));
+    CHECK(module->abi == 3u && module->abi == DR_NATIVE_FLAT_ABI_VERSION && module->entry == fx.main && !strcmp(module->name, "fixture"));
     CHECK(module->export_count == 3 && !strcmp(module->exports[1].name, "loop") && module->exports[1].address == fx.loop);
     CHECK(load_module(argv[1]) && dr_native_links_bind_module(links, module));
     CHECK(!control() && !helpers() && !agreement());

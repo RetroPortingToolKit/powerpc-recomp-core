@@ -112,8 +112,11 @@ separately and shares no layout with the ABI above, which it leaves unchanged.
   imports, exports and, with `--relocatable`, operands and the load bias. The
   output carries the ABI version it was generated for, as text, and does not
   compile against another one.
-- Compile without FP contraction or fast-math. Results match `cpu/cpu.c`;
-  FPSCR status bits are not updated.
+- Compile without FP contraction or fast-math. Results match `cpu/cpu.c` built with
+  `-DDOLRECOMP_EXACT_FUSED=ON`; FPSCR status bits are not updated. That option is off by
+  default and for GameCube and Wii: without it the shared helpers trust the library's
+  `fma`, ignore the non-IEEE mode in fused operations and can lose a NaN in frC, as
+  before. An interpreter beside this code also defines `DR_INTERPRETER_EXACT_FLOAT`.
 
 The relocations of a module decide what is compiled. A field in the file may hold
 anything, so `rpx_module_link` first writes every relocation to the module's own

@@ -73,17 +73,26 @@ else()
 endif()
 
 # Whether ppc_fma, and with it the interpreter, rounds fused operations exactly
-# instead of trusting the library's fma, and to zero in the non-IEEE mode. Code of
-# function-native-rpx always does.
-option(DOLRECOMP_EXACT_FUSED "Round the fused operations of the interpreter exactly" OFF)
-add_library(dr_cpu STATIC src/cpu/cpu.c src/cpu/fp_fused.c)
+# instead of trusting the library's fma, and to zero in the non-IEEE mode, and
+# whether ppc_fmuls and ppc_fma keep a NaN in frC. Code of
+# function-native-rpx always does; a host of it turns this on. OFF leaves every
+# result of the shared helpers as it was, for GameCube and Wii.
+option(DOLRECOMP_EXACT_FUSED "Round the fused operations of the shared CPU helpers exactly, and keep a NaN in frC" OFF)
 if(DOLRECOMP_EXACT_FUSED)
-    target_compile_definitions(dr_cpu PRIVATE DR_CPU_EXACT_FUSED=1)
+    # cpu/fp_binary.h is also compiled into code that does not link dr_cpu.
+    target_compile_definitions(dr_fp_inline INTERFACE DR_CPU_EXACT_FUSED=1)
 endif()
-target_include_directories(dr_cpu PUBLIC ${DOLRECOMP_SRC})
-if(NOT WIN32)
-    target_link_libraries(dr_cpu PUBLIC m)
-endif()
+# dr_cpu_exact has the option on in every build, for the tests of both states.
+foreach(_cpu dr_cpu dr_cpu_exact)
+    add_library(${_cpu} STATIC src/cpu/cpu.c src/cpu/fp_fused.c)
+    if(DOLRECOMP_EXACT_FUSED OR _cpu STREQUAL "dr_cpu_exact")
+        target_compile_definitions(${_cpu} PUBLIC DR_CPU_EXACT_FUSED=1)
+    endif()
+    target_include_directories(${_cpu} PUBLIC ${DOLRECOMP_SRC})
+    if(NOT WIN32)
+        target_link_libraries(${_cpu} PUBLIC m)
+    endif()
+endforeach()
 
 add_library(dr_platform STATIC
     src/platform/fs.c
@@ -358,7 +367,7 @@ if(CMAKE_SIZEOF_VOID_P EQUAL 8 AND NOT MSVC)
             add_dependencies(${_test} native_flat_${_link})
             target_include_directories(${_test} PRIVATE "${_flat}/${_link}")
             target_compile_options(${_test} PRIVATE -ffp-contract=off -fwrapv -fno-strict-aliasing)
-            target_link_libraries(${_test} PRIVATE dr_interpreter dr_cpu dr_backend Threads::Threads)
+            target_link_libraries(${_test} PRIVATE dr_interpreter dr_cpu_exact dr_backend Threads::Threads)
             if(_access STREQUAL "checked")
                 target_compile_definitions(${_test} PRIVATE DR_NATIVE_CHECKED=1)
             endif()
@@ -423,6 +432,18 @@ foreach(_fp_test fpscr float_semantics)
     add_executable(test_${_fp_test}_inline tests/test_${_fp_test}.c)
     target_link_libraries(test_${_fp_test}_inline PRIVATE dr_cpu dr_fp_inline)
     add_test(NAME ${_fp_test}_inline COMMAND test_${_fp_test}_inline)
+endforeach()
+
+# The same with DOLRECOMP_EXACT_FUSED, out of line and inline.
+foreach(_fp_test fpscr float_semantics)
+    add_executable(test_${_fp_test}_exact tests/test_${_fp_test}.c)
+    target_link_libraries(test_${_fp_test}_exact PRIVATE dr_cpu_exact)
+    add_test(NAME ${_fp_test}_exact COMMAND test_${_fp_test}_exact)
+endforeach()
+foreach(_fp_test fpscr float_semantics fp_inline)
+    add_executable(test_${_fp_test}_inline_exact tests/test_${_fp_test}.c)
+    target_link_libraries(test_${_fp_test}_inline_exact PRIVATE dr_cpu_exact dr_fp_inline)
+    add_test(NAME ${_fp_test}_inline_exact COMMAND test_${_fp_test}_inline_exact)
 endforeach()
 
 # Both variants use the same emitted memory fixtures and cycle observation.

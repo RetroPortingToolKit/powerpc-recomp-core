@@ -114,14 +114,38 @@ int main(void) {
     CHECK(vxvc_unordered == 0, "fcmpu should not signal on a quiet NaN");
     CHECK(vxvc_ordered != 0, "fcmpo should signal on a quiet NaN");
 
-    /* A double NaN in frC stays one when the others lose their low bits. */
-    static const u64 nans[] = {0x7ff0000000000001ull, 0x7fffffffffffffffull, 0xffffffffffffffffull, 0x7ff4000012345678ull};
+    /* A double NaN in frC, times one. With DOLRECOMP_EXACT_FUSED it stays a NaN of
+     * its sign. Without, fmuls and the fused singles lose the first three to the
+     * rounding of frC to 25 bits: `shared` pins what GameCube and Wii get, which the
+     * option must not change. ps_mul looks at frC before it is rounded, with either. */
+    static const struct { u64 nan, shared; } nans[] = {
+        {0x7ff0000000000001ull, 0x7ff0000000000000ull}, {0x7fffffffffffffffull, 0x8000000000000000ull},
+        {0xffffffffffffffffull, 0}, {0x7ff4000012345678ull, 0x7ffc000000000000ull}};
     for (u32 i = 0; i < sizeof(nans) / sizeof(*nans); ++i) {
+        static const char* const names[] = {"fmuls", "fmadds", "ps_mul ps0", "ps_mul ps1"};
+        f64 nan, shared, results[4];
+        memcpy(&nan, &nans[i].nan, sizeof(nan));
+        memcpy(&shared, &nans[i].shared, sizeof(shared));
         cpu.fpscr = 0;
-        cpu.fpr[2] = 1.0;
-        memcpy(&cpu.fpr[3], &nans[i], sizeof(nans[i]));
+        cpu.fpr[2] = cpu.ps1[2] = 1.0;
+        cpu.fpr[3] = cpu.ps1[3] = nan;
         ppc_fmuls(&cpu, 1, 2, 3);
-        CHECK(isnan(cpu.fpr[1]) && !signbit(cpu.fpr[1]) == !(nans[i] >> 63), "fmuls of NaN %u is %g", i, cpu.fpr[1]);
+        results[0] = cpu.fpr[1];
+        CHECK(ppc_fma(&cpu, 1.0, nan, -0.0, true, false, false, &results[1]), "fmadds of NaN %u wrote nothing", i);
+        ppc_ps_mul_op(&cpu, 1, 2, 3);
+        results[2] = cpu.fpr[1];
+        results[3] = cpu.ps1[1];
+        for (u32 k = 0; k < 4; ++k) {
+#if defined(DR_CPU_EXACT_FUSED) && DR_CPU_EXACT_FUSED
+            const bool keeps = true;
+#else
+            const bool keeps = k >= 2 || isnan(shared);
+#endif
+            const f64 expected = keeps ? nan : shared;
+            CHECK(isnan(results[k]) == isnan(expected) && (isnan(expected) || results[k] == expected) &&
+                      !signbit(results[k]) == !signbit(expected),
+                  "%s of NaN %u is %g, not %g", names[k], i, results[k], expected);
+        }
     }
 
     cpu.fpscr = 0;
