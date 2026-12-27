@@ -454,7 +454,7 @@ static void emit_flat_transfer(FILE* out, const PPCInst* in, const DrNativeSymbo
         emit_flat_publish(out, regs, 0);
         fprintf(out, "    cpu->state.pc = DR_NATIVE_GUEST_PC(0x%08Xu);\n    return;\n    }\n", edge.target);
         emit_flat_at(out, in->address);
-        emit_save_restore(out, edge.symbol, NATIVE_FLAT, true);
+        emit_save_restore(out, edge.symbol, NATIVE_FLAT, regs);
         if (!in->lk)
             emit_flat_return(out, regs);
         break;

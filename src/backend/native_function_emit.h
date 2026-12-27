@@ -57,9 +57,10 @@ typedef struct {
     size_t interior_count;
     u8* entered;
     /* Flat ABI: lwarx and stwcx. call the host (native_function_flat_atomic.h)
-     * instead of keeping the reservation in CPUState alone. For a host that runs
-     * the guest's cores on several of its threads. Without it, the text is what
-     * it was before there was a choice. */
+     * instead of keeping the reservation in CPUState alone, and lfd and stfd of an
+     * aligned double are one access (native_function_flat_double.h). For a host
+     * that runs the guest's cores on several of its threads. Without it, the text
+     * is what it was before there was a choice. */
     bool host_atomics;
 } DrNativeEmission;
 

@@ -438,7 +438,7 @@ static void emit_storage_effect(FILE* out, const PPCInst* in, const char* operat
         fputs("    }\n", out);
 }
 
-static void emit_save_restore(FILE* out, const DrNativeSymbol* helper, NativeAccess checked, bool lean);
+static void emit_save_restore(FILE* out, const DrNativeSymbol* helper, NativeAccess checked, const NativeRegisters* regs);
 static void emit_local_switch(FILE* out, u32 pc, const u32* targets, size_t count, const NativeRegisters* regs);
 #include "native_function_fp_emit.inc"
 #include "native_function_flat_emit.inc"
@@ -693,7 +693,8 @@ static void emit_local_switch(FILE* out, u32 pc, const u32* targets, size_t coun
     fputs("    }\n", out);
 }
 
-static void emit_save_restore(FILE* out, const DrNativeSymbol* helper, NativeAccess checked, bool lean) {
+static void emit_save_restore(FILE* out, const DrNativeSymbol* helper, NativeAccess checked, const NativeRegisters* regs) {
+    const char* whole = regs->host_atomics ? "whole_" : "";
     const bool fp = helper->kind == DR_NATIVE_SAVE_FPR || helper->kind == DR_NATIVE_RESTORE_FPR;
     const bool save = helper->kind == DR_NATIVE_SAVE_GPR || helper->kind == DR_NATIVE_SAVE_FPR;
     const unsigned width = fp ? 8u : 4u;
@@ -702,16 +703,16 @@ static void emit_save_restore(FILE* out, const DrNativeSymbol* helper, NativeAcc
                                     (save ? PPC_OP_STW : PPC_OP_LWZ);
     const u32 cost = count*dr_ppc_num_cycles(operation)+dr_ppc_num_cycles(PPC_OP_BCLR);
     fprintf(out, "    work += %uu;\n", cost);
-    if (!lean)
+    if (!regs->lean)
         fprintf(out, "    cpu->instructions += %uu;\n", count+1u);
     for (unsigned reg = helper->first_register; reg < 32; ++reg) {
         const unsigned distance = (32u-reg)*width;
         if (fp && save)
-            fprintf(out, "    dr_native_store_double(cpu,mem,r[11]-%uu,f[%u].lane[0],%s);\n",
-                    distance, reg, timing_arguments(checked));
+            fprintf(out, "    dr_native_store_%sdouble(cpu,mem,r[11]-%uu,f[%u].lane[0],%s);\n",
+                    whole, distance, reg, timing_arguments(checked));
         else if (fp)
-            fprintf(out, "    f[%u].lane[0] = dr_native_load_double(cpu,mem,r[11]-%uu,%s);\n",
-                    reg, distance, timing_arguments(checked));
+            fprintf(out, "    f[%u].lane[0] = dr_native_load_%sdouble(cpu,mem,r[11]-%uu,%s);\n",
+                    reg, whole, distance, timing_arguments(checked));
         else if (save)
             fprintf(out, "    dr_native_memory_write(cpu,mem,r[11]-%uu,4,r[%u],%s);\n",
                     distance, reg, timing_arguments(checked));
@@ -794,7 +795,7 @@ static void emit_transfer(FILE* out, const PPCInst* in, DrNativeTransfer edge,
         emit_return(out,in,emission->rel_action);
         break;
     case DR_NATIVE_SAVE_RESTORE:
-        emit_save_restore(out, edge.symbol, emission->checked_memory, regs->lean);
+        emit_save_restore(out, edge.symbol, emission->checked_memory, regs);
         if (!in->lk) {
             emit_publish(out,regs);
             emit_return(out,in,emission->rel_action);
@@ -839,7 +840,7 @@ static void emit_relocated_branch(FILE* out,const PPCInst* in,const DrNativeRelo
                 relocation->helper->address);
         emit_publish(out,regs);
         fputs("    dr_native_miss(cpu,site,target,DR_NATIVE_MISS_TARGET);\n    }\n",out);
-        emit_save_restore(out,relocation->helper,checked,regs->lean);
+        emit_save_restore(out,relocation->helper,checked,regs);
         fputs("    }\n",out);
         if(!in->lk) {
             emit_publish(out,regs);
@@ -1162,12 +1163,18 @@ bool dr_emit_native_function(FILE* out, const DrNativeSymbols* symbols,
         return false;
     }
     if (registers.flat) {
-        /* Only files that need it name the header, so that the option changes no other. */
-        for (u32 i = 0; registers.host_atomics && i < count; ++i)
-            if (instructions[i].op == PPC_OP_LWARX || instructions[i].op == PPC_OP_STWCX) {
-                fputs("#include \"backend/native_function_flat_atomic.h\"\n", out);
-                break;
-            }
+        /* Only files that need them name the headers, so that the option changes no other. */
+        bool reserves = false, doubles = false;
+        for (u32 i = 0; registers.host_atomics && i < count; ++i) {
+            const PPCOpcode op = instructions[i].op;
+            reserves |= op == PPC_OP_LWARX || op == PPC_OP_STWCX;
+            doubles |= (native_fp_op(op) && (fp_memory[op] & FP_DOUBLE)) ||
+                       (flow[i].edge.kind == DR_NATIVE_SAVE_RESTORE && fpr_helper(flow[i].edge.symbol));
+        }
+        if (reserves)
+            fputs("#include \"backend/native_function_flat_atomic.h\"\n", out);
+        if (doubles)
+            fputs("#include \"backend/native_function_flat_double.h\"\n", out);
         emit_flat_function(out,symbols,function,instructions,count,emission,&registers,flow,leaders,
                            BRANCH_TARGET,points,point_count);
         free(points);

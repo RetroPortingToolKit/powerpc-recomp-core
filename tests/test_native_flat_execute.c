@@ -363,6 +363,55 @@ static void* write_flag(void* target) {
     return NULL;
 }
 
+#if FLAT_HOST_ATOMICS && !DR_NATIVE_CHECKED
+/* Another core on the same double, which is all of one value or all of the other. */
+enum { WHOLE_ROUNDS = 200000 };
+static const u64 whole[2] = {0x1111111111111111ull, 0x2222222222222222ull};
+typedef struct { u64* at; bool store; u32 torn; bool stop; } OtherCore;
+static void* other_core_runs(void* of) {
+    OtherCore* o = of;
+    for (unsigned i = 0; !__atomic_load_n(&o->stop, __ATOMIC_ACQUIRE); i ^= 1u) {
+        if (o->store) {
+            __atomic_store_n(o->at, whole[i], __ATOMIC_RELAXED);
+        } else {
+            const u64 seen = __atomic_load_n(o->at, __ATOMIC_RELAXED);
+            o->torn += seen != whole[0] && seen != whole[1];
+        }
+    }
+    return NULL;
+}
+static u32 case_place(u32 word) {
+    u32 i = 0;
+    while (i < fx.case_count && fx.cases[i] != word)
+        ++i;
+    return i < fx.case_count ? FX_CASES + i * 8u : 0u;
+}
+/* lfd f1,16(r10) and stfd f1,16(r10), at a multiple of eight. */
+static int whole_doubles(void) {
+    const u32 place = SCRATCH + 0x180u;
+    for (unsigned store = 0; store < 2; ++store) {
+        const u32 function = case_place(FX_D(store ? 54 : 50, 1, 10, 0x10));
+        CHECK(function);
+        OtherCore other = {.at = (u64*)(void*)guest(place, 8), .store = !store};
+        *other.at = whole[0];
+        pthread_t thread;
+        CHECK(!pthread_create(&thread, NULL, other_core_runs, &other));
+        u32 torn = 0;
+        for (unsigned i = 0; i < WHOLE_ROUNDS; ++i) {
+            DrNativeCpu cpu = start(function);
+            cpu.state.gpr[10] = place - 0x10u;
+            cpu.state.fpr[1] = dr_native_float64(whole[i & 1u]);
+            dr_native_linked(&cpu, function + FLAT_BIAS)(&cpu, window);
+            const u64 seen = dr_native_float64_bits(cpu.state.fpr[1]);
+            torn += seen != whole[0] && seen != whole[1];
+        }
+        __atomic_store_n(&other.stop, true, __ATOMIC_RELEASE);
+        CHECK(!pthread_join(thread, NULL) && !torn && !other.torn);
+    }
+    return 0;
+}
+#endif
+
 static DrNativeCpu start_spill(u32 function) {
     DrNativeCpu cpu = start(function);
     cpu.state.gpr[3] = 5;
@@ -1042,6 +1091,9 @@ int main(int argc, char** argv) {
     CHECK(module->export_count == 3 && !strcmp(module->exports[1].name, "loop") && module->exports[1].address == fx.loop);
     CHECK(load_module(argv[1]) && dr_native_links_bind_module(links, module));
     CHECK(!control() && !helpers() && !agreement());
+#if FLAT_HOST_ATOMICS && !DR_NATIVE_CHECKED
+    CHECK(!whole_doubles());
+#endif
     unsigned left = 0, failed = 0, hardware = 0;
     CHECK(!compare_corpus(&hardware) && hardware == INTEGER_CORPUS_SIZE);
     unsigned long long compared = 0;

@@ -49,9 +49,9 @@ static void emit_fp_memory(FILE* out,const PPCInst* in,NativeAccess checked,unsi
                     in->rD,in->address,gqr,in->i,in->w,timing_arguments(checked));
     } else if (flags&FP_DOUBLE) {
         if (store)
-            fprintf(out,"    dr_native_store_double(cpu,mem,ea,f[%u].lane[0],%s);\n",in->rS,timing_arguments(checked));
+            fprintf(out,"    dr_native_store_%sdouble(cpu,mem,ea,f[%u].lane[0],%s);\n",regs->host_atomics ? "whole_" : "",in->rS,timing_arguments(checked));
         else
-            fprintf(out,"    f[%u].lane[0] = dr_native_load_double(cpu,mem,ea,%s);\n",in->rD,timing_arguments(checked));
+            fprintf(out,"    f[%u].lane[0] = dr_native_load_%sdouble(cpu,mem,ea,%s);\n",in->rD,regs->host_atomics ? "whole_" : "",timing_arguments(checked));
     } else if (store) {
         fprintf(out,"    dr_native_memory_write(cpu,mem,ea,4,%s(f[%u].lane[0]),%s);\n",
                 flags&FP_INTEGER ? "(u32)dr_native_float64_bits" : "dr_native_float32_bits",in->rS,timing_arguments(checked));

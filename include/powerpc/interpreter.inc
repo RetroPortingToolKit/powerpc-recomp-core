@@ -43,7 +43,11 @@
 #define DR_INTERPRETER_WRITE64(cpu,ea,value,cia) mem_write64(cpu,ea,value,cia)
 #endif
 /* lwarx and stwcx. A host that runs guest cores on several of its threads has
- * its own: the first returns the word, the second whether it was stored. */
+ * its own: the first returns the word, the second whether it was stored. Both or
+ * neither: a reservation of one kind is worth nothing to a store of the other. */
+#if defined(DR_INTERPRETER_LOAD_RESERVED) != defined(DR_INTERPRETER_STORE_CONDITIONAL)
+#error "Define both of DR_INTERPRETER_LOAD_RESERVED and DR_INTERPRETER_STORE_CONDITIONAL, or neither."
+#endif
 #ifndef DR_INTERPRETER_LOAD_RESERVED
 #define DR_INTERPRETER_LOAD_RESERVED(cpu,ea,cia) dr_interpreter_load_reserved(cpu,ea,cia)
 #define DR_INTERPRETER_STORE_CONDITIONAL(cpu,ea,value,cia) dr_interpreter_store_conditional(cpu,ea,value,cia)

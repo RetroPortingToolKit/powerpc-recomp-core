@@ -36,7 +36,7 @@ endforeach()
 
 generate(TRUE "" --accept-unentered ${_unknown})
 
-# --host-atomics changes the files that have lwarx or stwcx. and no other, and a file
+# --host-atomics changes the files that have lwarx, stwcx., lfd or stfd and no other, and a file
 # that stays the same is not written again.
 function(state _hashes _times)
     file(GLOB _files RELATIVE "${OUTPUT}" "${OUTPUT}/native_*")
@@ -57,14 +57,14 @@ if(NOT _plain STREQUAL _atomic)
 endif()
 set(_changed 0)
 foreach(_file IN LISTS _plain)
-    file(STRINGS "${OUTPUT}/${_file}" _calls REGEX "dr_native_(load_reserved|store_conditional)|native_function_flat_atomic")
+    file(STRINGS "${OUTPUT}/${_file}" _calls REGEX "dr_native_(load_reserved|store_conditional|(load|store)_whole_double)|native_function_flat_(atomic|double)")
     if(_calls)
         math(EXPR _changed "${_changed}+1")
         if(_plain_${_file} STREQUAL _atomic_${_file})
             message(FATAL_ERROR "${_file} had them without the option")
         endif()
     elseif(NOT _plain_${_file} STREQUAL _atomic_${_file})
-        message(FATAL_ERROR "--host-atomics changes ${_file}, which has no lwarx or stwcx.")
+        message(FATAL_ERROR "--host-atomics changes ${_file}, which has no lwarx, stwcx., lfd or stfd")
     elseif(NOT _plain_time_${_file} STREQUAL _atomic_time_${_file})
         message(FATAL_ERROR "${_file} was written again although it is the same")
     endif()

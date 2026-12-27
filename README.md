@@ -101,7 +101,10 @@ separately and shares no layout with the ABI above, which it leaves unchanged.
 - `lwarx` and `stwcx.` keep the reservation in `CPUState`, which is right while the
   host runs one guest thread at a time. With `--host-atomics` they call two functions
   of the host (`native_function_flat_atomic.h`), for one that runs the guest's cores
-  on several of its threads. Only the files that have such an instruction change;
+  on several of its threads. `lfd` and `stfd`, also those of an inlined register save
+  or restore, are then one access of the host if the address is a multiple of eight
+  (`native_function_flat_double.h`); otherwise, in checked builds and for paired singles
+  they stay an access per word. Only the files that have such an instruction change;
   the ABI and `native_module.h` do not. The other generators do not have the option.
 - A file whose text stays the same is not written again, so a build compiles only
   what differs after a change of the generator or its options.
