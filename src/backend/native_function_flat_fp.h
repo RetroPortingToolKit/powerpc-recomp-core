@@ -3,8 +3,9 @@
 #define DOLRECOMP_NATIVE_FUNCTION_FLAT_FP_H
 
 /* Results of the exact floating-point helpers in cpu/cpu.c and
- * cpu/fp_binary.h, without their FPSCR status updates. Of FPSCR, NI and RN
- * are honoured. Compile without FP contraction and without fast-math. */
+ * cpu/fp_binary.h as DOLRECOMP_EXACT_FUSED has them, without their FPSCR status
+ * updates. Of FPSCR, NI is honoured; RN only by fctiw, all else rounds to
+ * nearest. Compile without FP contraction and without fast-math. */
 #include "backend/native_function_flat_abi.h"
 #include "backend/native_function_fp.h"
 
