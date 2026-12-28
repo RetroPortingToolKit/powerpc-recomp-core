@@ -22,6 +22,8 @@ typedef struct {
     bool checked_memory;
     bool observe_entry;
     bool observe_scope;
+    /* Read-only wrapper events, independent of continuation admission. */
+    bool trace_module;
     DrNativeRelAction rel_action;
     u32 timebase_wait;
     u32 thread_save_site;

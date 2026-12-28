@@ -237,15 +237,15 @@ static size_t lower_target(const u32* targets, size_t count, u32 address) {
 }
 
 bool dr_native_lean_bodies;
-static bool guarded_addresses;
+bool dr_native_guarded_addresses;
 
 /* Remove the generator-wide options before the positional hook arguments. */
 bool dr_native_take_options(int* argc,char** argv) {
     int kept=2;
     for(int i=2;i<*argc;++i) {
-        if(!strcmp(argv[i],"--guarded-addresses") && !strcmp(argv[1],"function-native")) {
+        if(!strcmp(argv[i],"--guarded-addresses")) {
             dr_native_lean_bodies=true;
-            guarded_addresses=true;
+            dr_native_guarded_addresses=true;
             continue;
         }
         if(!strcmp(argv[i],"--no-instruction-state")) {
@@ -297,7 +297,7 @@ static bool emit_function(FILE* out, const DOLFile* dol, const DrNativeSymbols* 
         .thp_call_site=hooks->thp_call_site,
         .thp_length_register=hooks->thp_length_register,
         .wait_target_register=hooks->wait_target_register,
-        .lean=dr_native_lean_bodies,.guarded_addresses=guarded_addresses,
+        .lean=dr_native_lean_bodies,.guarded_addresses=dr_native_guarded_addresses,
     };
     return dr_emit_native_function_bytes(out,symbols,symbol,code,&emission);
 }
@@ -399,7 +399,7 @@ static bool emit_dol(const DOLFile* dol, const DrNativeSymbols* symbols, const c
         write_code_identity(catalog, dol);
         fputs(")\n", manifest);
         fprintf(manifest,"set(DR_NATIVE_FUNCTION_ABI %u)\n",DR_NATIVE_FUNCTION_ABI_VERSION);
-        fprintf(manifest,"set(DR_NATIVE_GUARDED_ADDRESSES %s)\n",guarded_addresses ? "ON" : "OFF");
+        fprintf(manifest,"set(DR_NATIVE_GUARDED_ADDRESSES %s)\n",dr_native_guarded_addresses ? "ON" : "OFF");
         fprintf(manifest,"set(DR_NATIVE_INSTRUCTION_STATE %s)\n",dr_native_lean_bodies ? "OFF" : "ON");
         if(hooks->thp_call_site)
             fprintf(manifest,"set(DR_NATIVE_THP_SOURCE \"${CMAKE_CURRENT_LIST_DIR}/native_%04u.c\")\n",thp_shard);

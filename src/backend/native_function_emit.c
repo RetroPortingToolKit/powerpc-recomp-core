@@ -1238,9 +1238,17 @@ bool dr_emit_native_function(FILE* out, const DrNativeSymbols* symbols,
         fprintf(out,"        if(dr_native_checked_entry(cpu,DR_NATIVE_GUEST_PC(0x%08Xu),mem)) { --cpu->depth; return; }\n",
                 function->address);
     fprintf(out,"        cpu->enter(cpu,DR_NATIVE_GUEST_PC(0x%08Xu));\n    }\n",function->address);
+    if(emission->trace_module)
+        fprintf(out,"#if DR_NATIVE_TRACE_MODULES\n"
+                    "    if(cpu->observe_entry)cpu->observe_entry(cpu,DR_NATIVE_GUEST_PC(0x%08Xu));\n"
+                    "#endif\n",function->address);
     if(emission->observe_scope)
         fprintf(out,"    if(cpu->observe_entry)cpu->observe_entry(cpu,DR_NATIVE_GUEST_PC(0x%08Xu));\n",function->address);
     fprintf(out,"    dr_native_body_%08X(cpu,mem);\n",function->address);
+    if(emission->trace_module)
+        fprintf(out,"#if DR_NATIVE_TRACE_MODULES\n"
+                    "    if(!cpu->resume && cpu->observe_entry)cpu->observe_entry(cpu,DR_NATIVE_GUEST_PC(0x%08Xu)|1u);\n"
+                    "#endif\n",function->address);
     if(regs->guarded_addresses)fputs("    --cpu->depth;\n",out);
     if(!registers.lean)
         fputs("    cpu->frame=previous;\n",out);
