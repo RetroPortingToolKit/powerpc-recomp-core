@@ -1349,8 +1349,13 @@ bool dr_emit_native_function(FILE* out, const DrNativeSymbols* symbols,
         for (u32 i = 0; i < count; ++i)
             if (leaders[i] & ENTRY_POINT)
                 points[point_count++] = function->address + i*4u;
-    } else if (continuable && !relocation_count && !(emission->thread_save_site>=function->address &&
-        emission->thread_save_site-function->address<function->size)) {
+    } else if (continuable && !relocation_count) {
+        // A scheduler can be snapshotted in its idle loop. Its native
+        // save token belongs to the old stack and cannot be reused, but
+        // the loop back edge has published the full bank. Enter through
+        // the normal reload, leaving token-based resume to live frames.
+        const bool scheduler=emission->thread_save_site>=function->address &&
+            emission->thread_save_site-function->address<function->size;
         /* Back edges publish architectural state before calling the service
          * routine. A returning interrupt can resume at that same block, even
          * after an intervening thread switch unwinds the native frame. Merge
@@ -1362,8 +1367,10 @@ bool dr_emit_native_function(FILE* out, const DrNativeSymbols* symbols,
             if(edge.local_back_edge)
                 leaders[(edge.target-function->address)/4u]|=ENTRY_POINT;
         }
-        for(size_t i=0;i<target_count;++i)
-            leaders[(local_targets[i]-function->address)/4u]|=ENTRY_POINT;
+        if(!scheduler) {
+            for(size_t i=0;i<target_count;++i)
+                leaders[(local_targets[i]-function->address)/4u]|=ENTRY_POINT;
+        }
         point_count=0;
         for(u32 i=1;i<count;++i) {
             if((leaders[i] & (BRANCH_TARGET|ENTRY_POINT))==(BRANCH_TARGET|ENTRY_POINT))

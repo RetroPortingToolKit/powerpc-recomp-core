@@ -388,6 +388,8 @@ static bool constant_before(const Image* image, u32 first, u32 at, u8 reg, u32* 
     /* Optimized switches hoist a table base into a nonvolatile GPR in
      * the prologue. Keep the index and bounds search close to the load.
      * Only use the extended window for a bounded, validated table. */
+    // A short-lived register may add the low half to a nonvolatile
+    // high half set in the prologue. Extend only that nonvolatile lookup.
     const u32 distance=reg>=14 && extended ? 256u : TABLE_SEARCH_WORDS;
     for (u32 a = at; a > first && at - a < distance * 4u;) {
         a -= 4u;
@@ -403,7 +405,7 @@ static bool constant_before(const Image* image, u32 first, u32 at, u8 reg, u32* 
             return true;
         }
         if (in.op == PPC_OP_ADDI && in.rD == reg) {
-            if (in.rA && !constant_before(image, first, a, in.rA, &base, depth + 1, false))
+            if (in.rA && !constant_before(image, first, a, in.rA, &base, depth + 1, extended && depth == 0))
                 return false;
             *value = base + (u32)(s32)in.simm;
             return true;
@@ -506,10 +508,10 @@ static bool recover_table(Image* image, u32 first, u32 limit, u32 bctr, bool pro
         index = load.rB;
     else if (constant_before(image, first, at_load, load.rB, &table, 0, false))
         index = load.rA;
-    else if (load.rA>=14 && constant_before(image, first, at_load, load.rA, &table, 0, true)) {
+    else if (constant_before(image, first, at_load, load.rA, &table, 0, true)) {
         index=load.rB;
         hoisted=true;
-    } else if (load.rB>=14 && constant_before(image, first, at_load, load.rB, &table, 0, true)) {
+    } else if (constant_before(image, first, at_load, load.rB, &table, 0, true)) {
         index=load.rA;
         hoisted=true;
     }
