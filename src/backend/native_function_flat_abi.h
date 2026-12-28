@@ -218,6 +218,30 @@ DR_NATIVE_INLINE void dr_native_memory_write(DrNativeCpu* cpu, u8* mem, u32 ea,
 #endif
 }
 
+/* The rest of what native_function_fp.h asks of an ABI. No operand has a cell
+ * here: its lanes stay accesses of their own, and nothing counts them. */
+DR_NATIVE_INLINE const u8* dr_native_load_cell(const DrNativeCpu* cpu, const u8* mem, u32 ea,
+                                               unsigned bytes, bool checked) {
+    (void)cpu; (void)mem; (void)ea; (void)bytes; (void)checked;
+    return NULL;
+}
+
+DR_NATIVE_INLINE u8* dr_native_store_cell(const DrNativeCpu* cpu, u8* mem, u32 ea,
+                                          unsigned bytes, bool checked) {
+    (void)cpu; (void)mem; (void)ea; (void)bytes; (void)checked;
+    return NULL;
+}
+
+DR_NATIVE_INLINE u32 dr_native_quant_read(DrNativeCpu* cpu, const u8* mem, u32 ea,
+                                          unsigned bytes, bool checked, u64 work) {
+    return dr_native_memory_read(cpu, mem, ea, bytes, checked, work);
+}
+
+DR_NATIVE_INLINE void dr_native_quant_write(DrNativeCpu* cpu, u8* mem, u32 ea,
+                                            unsigned bytes, u32 value, bool checked, u64 work) {
+    dr_native_memory_write(cpu, mem, ea, bytes, value, checked, work);
+}
+
 DR_NATIVE_INLINE void dr_native_zero_line(DrNativeCpu* cpu, u8* mem, u32 ea) {
     ea &= ~31u;
 #if DR_NATIVE_CHECKED

@@ -31,7 +31,17 @@
 #define DR_NATIVE_MEMORY_BASE 0x80000000u
 #endif
 
-#define DR_NATIVE_FUNCTION_ABI_VERSION 8u
+#define DR_NATIVE_FUNCTION_ABI_VERSION 9u
+
+#if defined(DR_NATIVE_RAM_VIEW) && DR_NATIVE_RAM_VIEW
+#if !DR_NATIVE_GUARDED_ADDRESSES || !DR_NATIVE_STORE_MAP_ONLY
+#error "Direct RAM views require guarded storage and a stores-only physical map"
+#endif
+#if DR_NATIVE_ADDRESS_ALIAS != 0x40000000u || DR_NATIVE_MEMORY_BASE != 0x80000000u
+#error "Direct RAM views know only the GameCube and Wii address window"
+#endif
+enum { DrNativeViewShift=23, DrNativeViewBytes=1u<<DrNativeViewShift };
+#endif
 
 typedef struct DrNativeCpu DrNativeCpu;
 typedef void (*DrNativeFunction)(DrNativeCpu*, u8* mem);
@@ -96,6 +106,23 @@ typedef struct {
 
 /* Native bodies keep working registers in C locals and publish complete
  * architectural state before calls, services and interpreter continuations. */
+typedef struct {
+    /* Live owner-thread bindings. Only middle stores into a private burst
+     * can skip the device. Starting a redirected burst may reserve storage. */
+    u8* data;
+    u32* size;
+    u64* bytes;
+    const bool *failed,*device_failed;
+    const bool* redirected;
+    u8* const* storage;
+    const u32* cursor;
+    u32* dirty_domains;
+    u32 domain_bit;
+    bool reserve_first;
+    void (*observe)(DrNativeCpu*,u32,unsigned,u32);
+    u64 stores,appended;
+} DrNativeGather;
+
 struct DrNativeCpu {
     u32 gpr[14], cr, lr, ctr, xer;
     DrNativeFloat fpr[14];
@@ -116,6 +143,7 @@ struct DrNativeCpu {
     u8 mem1_page_range_flag;
     u8 mem1_shared_range_flag;
     bool direct_stores;
+    DrNativeGather gather;
     void (*service)(DrNativeCpu*, u32 pc);
     void (*observe_entry)(DrNativeCpu*, u32 pc);
     /* A pending resume identifies one live continuation on the active fiber.
@@ -161,7 +189,58 @@ struct DrNativeCpu {
      * check only the pages whose live code differs from its catalog body. */
     const u32* enter_pages;
     u32 enter_base, enter_page_count;
+    /* ABI 9. Optional owner-thread storage at the locked cache EA.
+     * Hosts may bind it only while DMA is synchronous. Nonzero page
+     * owners route observed or externally ordered accesses to the host. */
+    u8* locked_cache;
+    u32 locked_cache_size;
+    const u8* locked_cache_pages;
+    u64* quant_device;
+#if DR_NATIVE_GUARDED_ADDRESSES
+    /* The depth belongs to the active cooperative stack. */
+    unsigned depth,depth_limit;
+    bool (*admit)(DrNativeCpu*,u32,unsigned,bool);
+    DrNativeFunction checked_target;
+    u32 checked_pc;
+    /* Exact unexecuted suffix at an observed access in a precharged block. */
+    u32 address_suffix,unretired_instructions;
+    /* Optional second RAM bank. Page indices are relative to this bank.
+     * No flat host mapping between the two allocations is required. */
+    u8* mem2;
+    u32 mem2_size;
+    const u8* mem2_pages;
+#if defined(DR_NATIVE_RAM_VIEW) && DR_NATIVE_RAM_VIEW
+    /* Owned by the machine, never by an individual native stack. Only
+     * populated entries name contiguous, fully backed guest segments. */
+    u8* ram_view[1u<<(32u-DrNativeViewShift)];
+#endif
+#endif
 };
+
+#if defined(DR_NATIVE_RAM_VIEW) && DR_NATIVE_RAM_VIEW
+/* Install while quiescent, before exposing any native entry. This view
+ * covers fully backed cached/uncached RAM below the device window. Keep
+ * device pages, physical aliases and incomplete final segments on the bus.
+ * The owner must rebind after any change to the backing or its extent. */
+static inline bool dr_native_bind_ram_view(DrNativeCpu* cpu,size_t page_count) {
+    memset(cpu->ram_view,0,sizeof(cpu->ram_view));
+    const u32 bank=0x10000000u;
+    if(!cpu->memory_pages || cpu->mem1_size>0x0c000000u || cpu->mem2_size>bank ||
+       (cpu->mem1_size && (!cpu->mem1 || page_count<(cpu->mem1_size+4095u)/4096u)) ||
+       (cpu->mem2_size && (!cpu->mem2 || page_count<(bank+cpu->mem2_size+4095u)/4096u ||
+         cpu->mem2_pages!=cpu->memory_pages+(bank>>12))))return false;
+    for(unsigned i=0;i<2;++i) {
+        const u32 size=i ? cpu->mem2_size : cpu->mem1_size;
+        u8* base=i ? cpu->mem2 : cpu->mem1;
+        for(u32 at=0;at+DrNativeViewBytes<=size;at+=DrNativeViewBytes) {
+            const u32 ea=0x80000000u+i*bank+at;
+            cpu->ram_view[ea>>DrNativeViewShift]=base+at;
+            cpu->ram_view[(ea|0x40000000u)>>DrNativeViewShift]=base+at;
+        }
+    }
+    return true;
+}
+#endif
 
 static inline bool dr_native_enter_selected(const DrNativeCpu* cpu,u32 pc) {
     const u32* pages=cpu->enter_pages;
@@ -202,6 +281,21 @@ static inline _Noreturn void dr_native_miss(DrNativeCpu* cpu,u32 site,u32 target
     dr_native_fault(cpu,site,target);
 }
 
+#if DR_NATIVE_GUARDED_ADDRESSES
+/* A verified direct call can lead to a host-owned body deliberately
+ * excluded from the active catalog. Run its checked page as a leaf too.
+ * A null page filter denotes a global invalidation and must enter the
+ * host guard instead, even if the old catalog still lists the body. */
+static inline bool dr_native_checked_entry(DrNativeCpu* cpu,u32 target,u8* memory) {
+    const u32 offset=(target&~DR_NATIVE_ADDRESS_ALIAS)-cpu->enter_base;
+    if(!cpu->enter_pages || offset>=cpu->mem1_size || !cpu->linked ||
+       cpu->linked[offset>>2] || !cpu->checked_target)return false;
+    cpu->checked_pc=target;
+    cpu->checked_target(cpu,memory);
+    return true;
+}
+#endif
+
 static inline DrNativeFunction dr_native_linked(DrNativeCpu* cpu, u32 pc, u32 target) {
     const u32 offset = (target & ~DR_NATIVE_ADDRESS_ALIAS) - DR_NATIVE_LINK_BASE;
     if (cpu->linked && offset < DR_NATIVE_LINK_SIZE) {
@@ -209,6 +303,12 @@ static inline DrNativeFunction dr_native_linked(DrNativeCpu* cpu, u32 pc, u32 ta
         if (entry)
             return entry;
     }
+#if DR_NATIVE_GUARDED_ADDRESSES
+    if(cpu->checked_target && cpu->depth<cpu->depth_limit) {
+        cpu->checked_pc=target;
+        return cpu->checked_target;
+    }
+#endif
     dr_native_miss(cpu, pc, target,DR_NATIVE_MISS_TARGET);
 }
 
@@ -233,6 +333,16 @@ static inline bool dr_native_page_observed(const DrNativeCpu* cpu,u8 owners,u32 
 #define DR_NATIVE_INLINE static inline
 #endif
 
+/* Some hosts permit writes only after a page has recorded its first
+ * dirty store. Translate their exact unobserved value, never a subset. */
+static inline u8 dr_native_owner(const u8* pages,u32 page) {
+#if defined(DR_NATIVE_DIRECT_PAGE_VALUE)
+    return pages[page]^DR_NATIVE_DIRECT_PAGE_VALUE;
+#else
+    return pages[page];
+#endif
+}
+
 u8* dr_native_mem1_tagged(const DrNativeCpu*,u32 address,u32 limit);
 
 /* Look up detailed ownership only on flagged pages. The generated code may
@@ -247,11 +357,84 @@ DR_NATIVE_INLINE u8* dr_native_mem1(const DrNativeCpu* cpu,u32 ea,unsigned bytes
     if (pages) {
         const u32 first = address >> 12;
         const u32 last = ((u32)limit - 1u) >> 12;
-        if (pages[first] || (first!=last && pages[last]))
+        if (dr_native_owner(pages,first) || (first!=last && dr_native_owner(pages,last)))
             return dr_native_mem1_tagged(cpu,address,(u32)limit);
     }
     return cpu->mem1 + address;
 }
+
+#if DR_NATIVE_GUARDED_ADDRESSES
+/* Return a host cell, not a guest EA. This admission is metadata-only:
+ * no readback, watch, publication, or speculative neighboring access. A
+ * group must fit one page in one bank. The normal callback authorizes
+ * anything else operation by operation, including multi-lane transfers.
+ * Only this host's explicitly write-only flags can be ignored on reads. */
+#ifndef DR_NATIVE_WRITE_ONLY_MASK
+#define DR_NATIVE_WRITE_ONLY_MASK 0u
+#endif
+DR_NATIVE_INLINE u8* dr_native_direct_span(const DrNativeCpu* cpu,u32 ea,unsigned size,bool store) {
+    if(!size || size>4096u || (ea&4095u)>4096u-size ||
+       (store && !cpu->direct_stores))return NULL;
+#if defined(DR_NATIVE_RAM_VIEW) && DR_NATIVE_RAM_VIEW
+    /* EA addition wrapped at 32 bits before admission. A segment is a
+     * multiple of the page size, so the width check above proves the
+     * entire access stays within one backing. Derive a physical page
+     * only after the full effective segment (including alias) matched.
+     * Both mirrors use the live dirty/code map, never a cached decision. */
+    u8* segment=cpu->ram_view[ea>>DrNativeViewShift];
+    if(!segment || (store && dr_native_owner(cpu->memory_pages,(ea&0x1fffffffu)>>12)))return NULL;
+    return segment+(ea&(DrNativeViewBytes-1u));
+#else
+    u32 at=(ea&~DR_NATIVE_ADDRESS_ALIAS)-DR_NATIVE_MEMORY_BASE;
+#if defined(DR_NATIVE_STORE_MAP_ONLY) && DR_NATIVE_STORE_MAP_ONLY
+    /* Only providers with a pure write-barrier map may elide that map.
+     * No speculative read, even for a grouped region. Accesses still
+     * occur through the backing (including protected pages) in order.
+     * Mixed load/store regions always take the full store admission. */
+    if(!store) {
+        if((u64)at+size<=cpu->mem1_size)return cpu->mem1+at;
+        at-=0x10000000u;
+        if((u64)at+size<=cpu->mem2_size && cpu->mem2)return cpu->mem2+at;
+        return NULL;
+    }
+#endif
+    const u8* pages=cpu->memory_pages;
+    u8* base=cpu->mem1;
+    if((u64)at+size>cpu->mem1_size) {
+        at-=0x10000000u;
+        if((u64)at+size>cpu->mem2_size || !cpu->mem2_pages)return NULL;
+        pages=cpu->mem2_pages;
+        base=cpu->mem2;
+    }
+    if(pages) {
+        const u8 ignore=store ? 0u : DR_NATIVE_WRITE_ONLY_MASK;
+        if(dr_native_owner(pages,at>>12)&~ignore)return NULL;
+    }
+    return base+at;
+#endif
+}
+
+bool dr_native_admit_observed(DrNativeCpu*,u32 ea,unsigned bytes,bool writing,u32 pc,u32 suffix);
+u32 dr_native_transfer_read(DrNativeCpu*,u32 ea,unsigned bytes,u64 work);
+void dr_native_transfer_write(DrNativeCpu*,u32 ea,unsigned bytes,u32 value,u64 work);
+
+DR_NATIVE_INLINE u32 dr_native_cell_read(DrNativeCpu* cpu,const u8* cell,u32 ea,
+                                          unsigned offset,unsigned bytes,u64 work) {
+    return cell ? dr_native_read_be(cell+offset,bytes) :
+                  dr_native_transfer_read(cpu,ea+offset,bytes,work);
+}
+DR_NATIVE_INLINE void dr_native_cell_write(DrNativeCpu* cpu,u8* cell,u32 ea,
+                                           unsigned offset,unsigned bytes,u32 value,u64 work) {
+    if(cell)dr_native_write_be(cell+offset,bytes,value);
+    else dr_native_transfer_write(cpu,ea+offset,bytes,value,work);
+}
+
+/* Catalogs emitted before the resolved-cell interface may still call it. */
+DR_NATIVE_INLINE bool dr_native_admit(DrNativeCpu* cpu,u32 ea,unsigned bytes,bool writing,u32 pc,u32 suffix) {
+    return dr_native_direct_span(cpu,ea,bytes,writing) ||
+           dr_native_admit_observed(cpu,ea,bytes,writing,pc,suffix);
+}
+#endif
 
 /* The native mapped view aliases backing MEM1. The generator keeps the
  * approved span inside this straight-line owner-thread region. Without a
@@ -278,7 +461,69 @@ void dr_native_store32(DrNativeCpu*,u32 ea,u32 value,u64 work);
 u32 dr_native_read_observed(DrNativeCpu*,u32 ea,unsigned bytes,u64 work);
 void dr_native_write_observed(DrNativeCpu*,u32 ea,unsigned bytes,u32 value,u64 work);
 
-DR_NATIVE_INLINE u32 dr_native_checked_read(DrNativeCpu* cpu,u32 ea,unsigned bytes,u64 work) {
+DR_NATIVE_INLINE u8* dr_native_locked_cell(const DrNativeCpu* cpu,u32 ea,unsigned bytes) {
+    const u32 offset=ea-0xe0000000u;
+    if((u64)offset+bytes>cpu->locked_cache_size || (offset&4095u)>4096u-bytes)
+        return NULL;
+    if(cpu->locked_cache_pages && cpu->locked_cache_pages[offset>>12])
+        return NULL;
+    return cpu->locked_cache+offset;
+}
+
+/* Keep the common MEM1 hit in the generated body. A flagged page is a
+ * candidate only. The width-specific helper still resolves exact owner
+ * ranges, page crossings, journals and reservations before publishing work. */
+DR_NATIVE_INLINE u8* dr_native_scalar_cell(const DrNativeCpu* cpu,u32 ea,unsigned bytes) {
+    const u32 at=(ea&~DR_NATIVE_ADDRESS_ALIAS)-DR_NATIVE_MEMORY_BASE;
+    if((u64)at+bytes>cpu->mem1_size) {
+#if DR_NATIVE_GUARDED_ADDRESSES
+        /* Resolve either mirror directly only within a single plain page.
+         * A first store, a watched page, or a crossing stays on the bus. */
+        const u32 second=at-0x10000000u;
+        if((u64)second+bytes<=cpu->mem2_size) {
+            if((second&4095u)>4096u-bytes || !cpu->mem2_pages ||
+               dr_native_owner(cpu->mem2_pages,second>>12))return NULL;
+            return cpu->mem2+second;
+        }
+#endif
+        return dr_native_locked_cell(cpu,ea,bytes);
+    }
+    if((at&4095u)>4096u-bytes)return NULL;
+    if(cpu->memory_pages && dr_native_owner(cpu->memory_pages,at>>12))
+        return NULL;
+    return cpu->mem1+at;
+}
+
+static inline void dr_native_gather_store(DrNativeCpu* cpu,u32 ea,unsigned bytes,u32 value,u64 work) {
+    DrNativeGather* pipe=&cpu->gather;
+    const u32 used=*pipe->size;
+    if((used || !pipe->reserve_first) && used+bytes<32u &&
+#if DR_NATIVE_GUARDED_ADDRESSES
+       /* A prior crossing may have left a partial burst and an earlier
+        * GPU deadline. Its next observer belongs on the bus. */
+       work-cpu->address_suffix<cpu->deadline &&
+#endif
+       !(bytes==4 && value==0x45000002u) && !*pipe->failed && !*pipe->device_failed) {
+        u8* data=*pipe->redirected ? *pipe->storage+*pipe->cursor : pipe->data;
+        dr_native_write_be(data+used,bytes,value);
+        *pipe->size=used+bytes;
+        *pipe->bytes+=bytes;
+        if(pipe->dirty_domains)*pipe->dirty_domains|=pipe->domain_bit;
+        ++pipe->stores;
+        pipe->appended+=bytes;
+        return;
+    }
+    cpu->work=work;
+    pipe->observe(cpu,ea,bytes,value);
+}
+
+DR_NATIVE_INLINE u32 dr_native_checked_read_kind(DrNativeCpu* cpu,u32 ea,unsigned bytes,u64 work,bool quant) {
+    if(bytes==1 || bytes==2 || bytes==4) {
+        const u8* cell=dr_native_scalar_cell(cpu,ea,bytes);
+        if(cell)return dr_native_read_be(cell,bytes);
+    }
+    if(quant && cpu->quant_device && (ea&~DR_NATIVE_ADDRESS_ALIAS)-DR_NATIVE_MEMORY_BASE>=cpu->mem1_size)
+        ++*cpu->quant_device;
     switch (bytes) {
     case 1: return dr_native_load8(cpu,ea,work);
     case 2: return dr_native_load16(cpu,ea,work);
@@ -287,7 +532,22 @@ DR_NATIVE_INLINE u32 dr_native_checked_read(DrNativeCpu* cpu,u32 ea,unsigned byt
     }
 }
 
-DR_NATIVE_INLINE void dr_native_checked_write(DrNativeCpu* cpu,u32 ea,unsigned bytes,u32 value,u64 work) {
+DR_NATIVE_INLINE void dr_native_checked_write_kind(DrNativeCpu* cpu,u32 ea,unsigned bytes,u32 value,u64 work,bool quant) {
+    if(bytes==1 || bytes==2 || bytes==4) {
+        if(cpu->direct_stores) {
+            u8* cell=dr_native_scalar_cell(cpu,ea,bytes);
+            if(cell) {
+                dr_native_write_be(cell,bytes,value);
+                return;
+            }
+        }
+        if((ea-0xcc008000u<32u || ea-0x0c008000u<32u) && cpu->gather.observe) {
+            dr_native_gather_store(cpu,ea,bytes,value,work);
+            return;
+        }
+    }
+    if(quant && cpu->quant_device && (ea&~DR_NATIVE_ADDRESS_ALIAS)-DR_NATIVE_MEMORY_BASE>=cpu->mem1_size)
+        ++*cpu->quant_device;
     switch (bytes) {
     case 1: dr_native_store8(cpu,ea,value,work); return;
     case 2: dr_native_store16(cpu,ea,value,work); return;
@@ -296,9 +556,50 @@ DR_NATIVE_INLINE void dr_native_checked_write(DrNativeCpu* cpu,u32 ea,unsigned b
     }
 }
 
+DR_NATIVE_INLINE u32 dr_native_checked_read(DrNativeCpu* cpu,u32 ea,unsigned bytes,u64 work) {
+    return dr_native_checked_read_kind(cpu,ea,bytes,work,false);
+}
+DR_NATIVE_INLINE void dr_native_checked_write(DrNativeCpu* cpu,u32 ea,unsigned bytes,u32 value,u64 work) {
+    dr_native_checked_write_kind(cpu,ea,bytes,value,work,false);
+}
+
+/* A host without a sparse EA mapping can still run admitted stack
+ * groups directly against the MEM1 backing. Never bias a pointer before
+ * the allocation. The entire guest interval was checked at admission. */
+DR_NATIVE_INLINE u32 dr_native_raw_offset(u32 ea) {
+#if DR_NATIVE_LINEAR_MEM1
+    return (ea&~DR_NATIVE_ADDRESS_ALIAS)-DR_NATIVE_MEMORY_BASE;
+#else
+    return ea;
+#endif
+}
+
+/* What native_function_fp.h asks of an ABI. A cell is the host address of a
+ * whole operand that needs no observation, or NULL: then each lane is an access
+ * of its own, in guest order. */
+DR_NATIVE_INLINE const u8* dr_native_load_cell(const DrNativeCpu* cpu,const u8* raw,u32 ea,
+                                               unsigned bytes,bool checked) {
+    return checked ? dr_native_scalar_cell(cpu,ea,bytes) : raw+dr_native_raw_offset(ea);
+}
+DR_NATIVE_INLINE u8* dr_native_store_cell(const DrNativeCpu* cpu,u8* raw,u32 ea,
+                                          unsigned bytes,bool checked) {
+    if(!checked)return raw+dr_native_raw_offset(ea);
+    return cpu->direct_stores ? dr_native_scalar_cell(cpu,ea,bytes) : NULL;
+}
+DR_NATIVE_INLINE u32 dr_native_quant_read(DrNativeCpu* cpu,const u8* raw,u32 ea,
+                                          unsigned bytes,bool checked,u64 work) {
+    return checked ? dr_native_checked_read_kind(cpu,ea,bytes,work,true) :
+                     dr_native_read_be(raw+dr_native_raw_offset(ea),bytes);
+}
+DR_NATIVE_INLINE void dr_native_quant_write(DrNativeCpu* cpu,u8* raw,u32 ea,
+                                            unsigned bytes,u32 value,bool checked,u64 work) {
+    if(checked)dr_native_checked_write_kind(cpu,ea,bytes,value,work,true);
+    else dr_native_write_be(raw+dr_native_raw_offset(ea),bytes,value);
+}
+
 DR_NATIVE_INLINE u32 dr_native_memory_read(DrNativeCpu* cpu,const u8* raw,u32 ea,
                                            unsigned bytes,bool checked,u64 work) {
-    return checked ? dr_native_checked_read(cpu,ea,bytes,work) : dr_native_read_be(raw+ea,bytes);
+    return checked ? dr_native_checked_read(cpu,ea,bytes,work) : dr_native_read_be(raw+dr_native_raw_offset(ea),bytes);
 }
 
 DR_NATIVE_INLINE void dr_native_memory_write(DrNativeCpu* cpu,u8* raw,u32 ea,
@@ -306,7 +607,7 @@ DR_NATIVE_INLINE void dr_native_memory_write(DrNativeCpu* cpu,u8* raw,u32 ea,
     if (checked)
         dr_native_checked_write(cpu,ea,bytes,value,work);
     else
-        dr_native_write_be(raw+ea,bytes,value);
+        dr_native_write_be(raw+dr_native_raw_offset(ea),bytes,value);
 }
 
 #undef DR_NATIVE_INLINE

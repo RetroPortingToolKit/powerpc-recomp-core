@@ -52,7 +52,8 @@ static void emit_flat_reload(FILE* out, const NativeRegisters* regs) {
 /* `left` instructions of the current block, this one included, are charged
  * already but not complete. */
 static void emit_flat_publish(FILE* out, const NativeRegisters* regs, u32 left) {
-    emit_flat_gpr(out, regs->gpr & ((u32)regs->dirty | ~(u32)NATIVE_GPR_MASK), true);
+    /* The flow is asked for the low bank only; the other registers are always published. */
+    emit_flat_gpr(out, regs->gpr & ((u32)regs->dirty | ~NATIVE_VOLATILE_MASK), true);
     if (regs->dirty & NATIVE_CR) fputs("    cpu->state.cr = cr;\n", out);
     if (regs->dirty & NATIVE_LR) fputs("    cpu->state.lr = lr;\n", out);
     if (regs->dirty & NATIVE_CTR) fputs("    cpu->state.ctr = ctr;\n", out);
@@ -62,7 +63,7 @@ static void emit_flat_publish(FILE* out, const NativeRegisters* regs, u32 left) 
     else
         fputs("    cpu->work = work;\n", out);
     if (regs->floating) {
-        emit_flat_fpr(out, regs->fpr & ((u32)(regs->dirty >> NativeFprBase) | ~(u32)NATIVE_GPR_MASK), true);
+        emit_flat_fpr(out, regs->fpr & ((u32)(regs->dirty >> NativeDirtyWidth) | ~NATIVE_VOLATILE_MASK), true);
         if (regs->dirty & NATIVE_FPSCR) fputs("    cpu->state.fpscr = fpscr;\n", out);
     }
 }

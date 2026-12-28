@@ -319,11 +319,57 @@ static void check_others(f64 a, f64 b) {
         fprintf(stderr, "frC %a: %a, not %a\n", a, dr_native_fp_frc(a), reference_frc(a));
 }
 
+/* psq_l and psq_st through the helpers that both ABIs share: every type and
+ * scale, each lane where it belongs, against scaling by the C library. */
+static void check_quantized(void) {
+    const f64 values[] = {0.0, -0.0, 1.0, -1.0, 0.5, 127.0, -128.5, 255.0, 256.0, 32767.0, -32769.0, 65535.5,
+                          0x1p-160, -0x1p-160, 0x1p127, -0x1p127, HUGE_VAL, -HUGE_VAL};
+    static const u32 words[] = {0x00000000u, 0x7f80ff01u, 0x80017fffu, 0xffff8000u};
+    static DrNativeCpu cpu;
+    for (u32 type = 4; type < 8u; ++type)
+        for (u32 scale = 0; scale < 64u; ++scale) {
+            const u32 half = scale << 8 | type;
+            const int shift = scale < 32u ? (int)scale : (int)scale - 64;
+            const unsigned bytes = type & 1u ? 2u : 1u;
+            u8 memory[16];
+            for (unsigned i = 0; i < COUNT(words); ++i) {
+                f64 lane[2];
+                memset(memory, 0, sizeof(memory));
+                dr_native_write_be(memory + 4, 4, words[i]);
+                for (unsigned n = 0; n < 2u; ++n) {
+                    const u32 raw = dr_native_read_be(memory + 4 + n * bytes, bytes);
+                    lane[n] = (f32)ldexp(type == 6u ? (f64)(s8)raw : type == 7u ? (f64)(s16)raw : (f64)raw, -shift);
+                }
+                const DrNativeFloat both = dr_native_quant_load(&cpu, memory, 0, 4, half << 16, false, DR_NATIVE_CHECKED, 0);
+                const DrNativeFloat one = dr_native_quant_load(&cpu, memory, 0, 4, half << 16, true, DR_NATIVE_CHECKED, 0);
+                if ((!same(both.lane[0], lane[0]) || !same(both.lane[1], lane[1]) || !same(one.lane[0], lane[0]) ||
+                     !same(one.lane[1], 1.0)) && failures++ < 20u)
+                    fprintf(stderr, "psq_l of type %u, scale %u, %08X\n", type, scale, words[i]);
+            }
+            for (unsigned i = 0; i < COUNT(values); ++i) {
+                const DrNativeFloat pair = {{values[i], values[COUNT(values) - 1u - i]}};
+                const f64 high = type == 4u ? 255.0 : type == 5u ? 65535.0 : type == 6u ? 127.0 : 32767.0;
+                const f64 low = type == 6u ? -128.0 : type == 7u ? -32768.0 : 0.0;
+                u8 expected[16];
+                memset(memory, 0xaa, sizeof(memory));
+                memset(expected, 0xaa, sizeof(expected));
+                for (unsigned n = 0; n < 2u; ++n) {
+                    const f64 scaled = ldexp(pair.lane[n], shift);
+                    dr_native_write_be(expected + 4 + n * bytes, bytes, (u32)(s32)(scaled >= high ? high : scaled <= low ? low : scaled));
+                }
+                dr_native_quant_store(&cpu, memory, 0, 4, half, false, DR_NATIVE_CHECKED, 0, pair);
+                if (memcmp(memory, expected, sizeof(memory)) && failures++ < 20u)
+                    fprintf(stderr, "psq_st of type %u, scale %u, %a\n", type, scale, values[i]);
+            }
+        }
+}
+
 int main(void) {
     enum { SIGNED = 2 * COUNT(edges) };
     f64 value[SIGNED];
     check_table();
     check_held();
+    check_quantized();
     for (unsigned i = 0; i < SIGNED; ++i)
         value[i] = dr_native_float64(edges[i / 2u] | (u64)(i & 1u) << 63);
     for (unsigned a = 0; a < SIGNED; ++a)

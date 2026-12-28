@@ -28,6 +28,8 @@ typedef struct {
     bool checked_memory;
     bool observe_entry;
     bool observe_scope;
+    /* Read-only wrapper events, independent of continuation admission. */
+    bool trace_module;
     DrNativeRelAction rel_action;
     u32 timebase_wait;
     u32 thread_save_site;
@@ -62,6 +64,9 @@ typedef struct {
      * that runs the guest's cores on several of its threads. Without it, the text
      * is what it was before there was a choice. */
     bool host_atomics;
+    /* Admit the whole span of an access before any of its effects. The files are
+     * compiled with DR_NATIVE_GUARDED_ADDRESSES. Not in the flat ABI. */
+    bool guarded_addresses;
 } DrNativeEmission;
 
 /* Emit one host function. The caller writes the ABI include and supplies

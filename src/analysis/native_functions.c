@@ -163,7 +163,11 @@ bool dr_native_symbols_read(FILE* input, const DrNativeSection* sections,
             goto fail;
         }
         if (symbol->kind == DR_NATIVE_FUNCTION) {
-            if (symbol->address < function_end) {
+            /* A DOL assembly entry can name a suffix of an existing body.
+             * Keep the same end so containing-function lookup remains valid
+             * past every inner entry. REL extents still have unique owners. */
+            if (symbol->address < function_end &&
+                (sections || symbol->address + symbol->size != function_end)) {
                 fprintf(stderr, "overlapping native functions at %08X\n", symbol->address);
                 goto fail;
             }
@@ -238,7 +242,7 @@ DrNativeTransfer dr_native_transfer(const DrNativeSymbols* symbols,
         edge.kind = DR_NATIVE_CALL_FUNCTION;
     } else if (target >= function->address && target - function->address < function->size) {
         edge.kind = in->lk ? DR_NATIVE_CALL_INTERIOR : DR_NATIVE_BRANCH_LOCAL;
-        edge.local_back_edge = !in->lk && target <= in->address;
+        edge.local_back_edge = target <= in->address;
     } else if (!edge.symbol || edge.symbol->kind == DR_NATIVE_JUMP_TABLE ||
                edge.symbol->kind == DR_NATIVE_POTENTIAL_JUMP_TABLE ||
                edge.symbol->kind == DR_NATIVE_BRANCH_TABLE ||

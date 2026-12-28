@@ -155,7 +155,7 @@ static bool emit_rel(const RelEmission* data,const DrNativeSymbols* symbols,cons
             if(data->possible_targets[(address-text->address)/4u])targets[target_count++]=address;
         const DrNativeEmission emission={.local_targets=targets,.target_count=target_count,
             .relocations=data->operands+first,.relocation_count=next-first,.checked_memory=true,
-            .lean=dr_native_lean_bodies};
+            .trace_module=dr_native_guarded_addresses,.lean=dr_native_lean_bodies,.guarded_addresses=dr_native_guarded_addresses};
         ok=dr_emit_native_function_bytes(shard,symbols,fn,text->data+(fn->address-text->address),&emission);
         if(!ok)fprintf(stderr,"REL %u could not emit function %08X\n",id,fn->address);
         fprintf(catalog,"extern void dr_native_%08X(DrNativeCpu*,u8*);\n"
@@ -194,7 +194,7 @@ static bool emit_rel(const RelEmission* data,const DrNativeSymbols* symbols,cons
 int dr_native_function_rel_main(int argc,char** argv) {
     if(!dr_native_take_options(&argc,argv))return 1;
     if(argc!=6 && argc!=7) {
-        fprintf(stderr,"usage: %s function-native-rel [--no-instruction-state] REL DTK_SYMBOLS OUTPUT_DIRECTORY"
+        fprintf(stderr,"usage: %s function-native-rel [--no-instruction-state | --guarded-addresses] REL DTK_SYMBOLS OUTPUT_DIRECTORY"
                        " CANONICAL_FILE_BASE [DOL_SYMBOLS]\n",argv[0]);
         return 1;
     }
