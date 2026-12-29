@@ -605,13 +605,21 @@ static bool plan_exports(RpxPlan* plan, const RpxModule* module) {
             for (u32 i = 0; i < count; ++i) {
                 const u32 address = plan->exports[plan->export_count].original, at = read_be32(table->data + 12u + 8u*i);
                 const char* name = at < 8u + 8u*count ? NULL : name_at(table, at);
-                const bool data = !(table->flags & RPX_SHF_EXEC);
+                bool data = !(table->flags & RPX_SHF_EXEC);
                 s32 owner = -1;
                 for (u32 j = 0; j < plan->section_count; ++j)
                     if (address >= plan->sections[j].original && address - plan->sections[j].original < plan->sections[j].size)
                         owner = (s32)j;
                 if (!name)
                     return fail("export has no valid name", address);
+                /* Some Cafe libraries put both functions and objects in the
+                 * executable export table. Only publish an object as data,
+                 * never as a callable entry or a pointer into loader tables. */
+                if (!data && owner >= 0 && plan->sections[owner].region == RPX_REGION_DATA) {
+                    const RpxSection* target = &module->sections[plan->sections[owner].source];
+                    data = !(target->flags & RPX_SHF_EXEC) &&
+                           (target->type == RPX_SHT_PROGBITS || target->type == RPX_SHT_NOBITS);
+                }
                 if (owner < 0 || (!data && ((address & 3u) ||
                                   !rpx_section_is_code(&module->sections[plan->sections[owner].source]))))
                     return fail("export target is outside the loaded image", address);
