@@ -363,15 +363,6 @@ DR_NATIVE_INLINE u8* dr_native_mem1(const DrNativeCpu* cpu,u32 ea,unsigned bytes
     return cpu->mem1 + address;
 }
 
-#if DR_NATIVE_GUARDED_ADDRESSES
-/* Return a host cell, not a guest EA. This admission is metadata-only:
- * no readback, watch, publication, or speculative neighboring access. A
- * group must fit one page in one bank. The normal callback authorizes
- * anything else operation by operation, including multi-lane transfers.
- * Only this host's explicitly write-only flags can be ignored on reads. */
-#ifndef DR_NATIVE_WRITE_ONLY_MASK
-#define DR_NATIVE_WRITE_ONLY_MASK 0u
-#endif
 DR_NATIVE_INLINE u8* dr_native_locked_cell(const DrNativeCpu* cpu,u32 ea,unsigned bytes) {
     const u32 offset=ea-0xe0000000u;
     if((u64)offset+bytes>cpu->locked_cache_size || (offset&4095u)>4096u-bytes)
@@ -381,6 +372,15 @@ DR_NATIVE_INLINE u8* dr_native_locked_cell(const DrNativeCpu* cpu,u32 ea,unsigne
     return cpu->locked_cache+offset;
 }
 
+#if DR_NATIVE_GUARDED_ADDRESSES
+/* Return a host cell, not a guest EA. This admission is metadata-only:
+ * no readback, watch, publication, or speculative neighboring access. A
+ * group must fit one page in one bank. The normal callback authorizes
+ * anything else operation by operation, including multi-lane transfers.
+ * Only this host's explicitly write-only flags can be ignored on reads. */
+#ifndef DR_NATIVE_WRITE_ONLY_MASK
+#define DR_NATIVE_WRITE_ONLY_MASK 0u
+#endif
 DR_NATIVE_INLINE u8* dr_native_direct_span(const DrNativeCpu* cpu,u32 ea,unsigned size,bool store) {
     if(!size || size>4096u || (ea&4095u)>4096u-size ||
        (store && !cpu->direct_stores))return NULL;
