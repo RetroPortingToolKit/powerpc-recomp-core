@@ -382,16 +382,22 @@ static u32 next_boundary(const Image* image, u32 address, u8 mask) {
 
 /* --- switch tables ---------------------------------------------------- */
 
+static u32 last_writer(const Image* image, u32 first, u32 at, u8 reg);
+
 static bool constant_before(const Image* image, u32 first, u32 at, u8 reg, u32* value, int depth, bool extended) {
     if (depth > 4)
         return false;
-    /* Optimized switches hoist a table base into a nonvolatile GPR in
-     * the prologue. Keep the index and bounds search close to the load.
-     * Only use the extended window for a bounded, validated table. */
-    // A short-lived register may add the low half to a nonvolatile
-    // high half set in the prologue. Extend only that nonvolatile lookup.
-    const u32 distance=reg>=14 && extended ? 256u : TABLE_SEARCH_WORDS;
-    for (u32 a = at; a > first && at - a < distance * 4u;) {
+    /* A bounded switch can keep its table base in a nonvolatile GPR
+     * from the prologue, across calls and unrelated FPR definitions.
+     * Resolve exactly its reaching write inside this function. Keep
+     * volatile operands, the index and the bound local to the load. */
+    if (extended && reg >= 14) {
+        const u32 writer = last_writer(image, first, at, reg);
+        if (writer == NOWHERE)
+            return false;
+        at = writer + 4u;
+    }
+    for (u32 a = at; a > first && at - a < TABLE_SEARCH_WORDS * 4u;) {
         a -= 4u;
         u32 raw;
         if (!read_word(image, a, &raw))
@@ -422,6 +428,8 @@ static bool constant_before(const Image* image, u32 first, u32 at, u8 reg, u32* 
             *value = base | in.uimm;
             return true;
         }
+        if (extended && reg >= 14)
+            return false;
         /* Any other instruction naming reg as its destination ends the search. */
         if (image->branch_forms && writes_ra(raw)) {
             if (in.rA == reg)
