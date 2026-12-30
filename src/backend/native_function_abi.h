@@ -372,6 +372,16 @@ DR_NATIVE_INLINE u8* dr_native_mem1(const DrNativeCpu* cpu,u32 ea,unsigned bytes
 #ifndef DR_NATIVE_WRITE_ONLY_MASK
 #define DR_NATIVE_WRITE_ONLY_MASK 0u
 #endif
+#if defined(DR_NATIVE_READ_SPANS) && DR_NATIVE_READ_SPANS
+/* Host-owned, indexed by physical 4 KiB page like the store barrier.
+ * A read span can use a coherent read-only alias only if its entire
+ * width is free of observations. Mixed groups use the store path. */
+extern u8 dr_native_read_pages[1u<<17];
+u8* dr_native_read_span(u8* primary,u32 physical,unsigned size);
+#if DR_NATIVE_READ_SPANS >= 2
+u8* dr_native_store_span(u8* primary,u32 physical,unsigned size);
+#endif
+#endif
 DR_NATIVE_INLINE u8* dr_native_direct_span(const DrNativeCpu* cpu,u32 ea,unsigned size,bool store) {
     if(!size || size>4096u || (ea&4095u)>4096u-size ||
        (store && !cpu->direct_stores))return NULL;
@@ -383,6 +393,15 @@ DR_NATIVE_INLINE u8* dr_native_direct_span(const DrNativeCpu* cpu,u32 ea,unsigne
      * Both mirrors use the live dirty/code map, never a cached decision. */
     u8* segment=cpu->ram_view[ea>>DrNativeViewShift];
     if(!segment || (store && dr_native_owner(cpu->memory_pages,(ea&0x1fffffffu)>>12)))return NULL;
+#if defined(DR_NATIVE_READ_SPANS) && DR_NATIVE_READ_SPANS
+#if DR_NATIVE_READ_SPANS >= 2
+    /* Only after normal direct-store, page, reservation and width checks. */
+    if(store && dr_native_read_pages[(ea&0x1fffffffu)>>12])
+        return dr_native_store_span(segment+(ea&(DrNativeViewBytes-1u)),ea&0x1fffffffu,size);
+#endif
+    if(!store && dr_native_read_pages[(ea&0x1fffffffu)>>12])
+        return dr_native_read_span(segment+(ea&(DrNativeViewBytes-1u)),ea&0x1fffffffu,size);
+#endif
     return segment+(ea&(DrNativeViewBytes-1u));
 #else
     u32 at=(ea&~DR_NATIVE_ADDRESS_ALIAS)-DR_NATIVE_MEMORY_BASE;
