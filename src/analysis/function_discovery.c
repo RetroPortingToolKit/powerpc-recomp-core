@@ -254,6 +254,17 @@ static bool is_prologue(u32 raw) {
     return (raw & 0xFFFF0000u) == 0x94210000u && (raw & 0x8000u);
 }
 
+/* Two distinct callable entries can be consecutive branches to one body.
+ * The second looks like a b $+4 no-op, but inlining the body there leaves
+ * the first entry with an interior target and no native tail call. Require
+ * an existing boundary at the second entry and a real prologue after it. */
+static bool adjacent_entry_body(const Image* image, u32 start, u32 limit, u32 pc, u32 raw) {
+    u32 second, body;
+    return pc == start && limit - start == 4u && raw == 0x48000008u &&
+           read_word(image, limit, &second) && second == 0x48000004u &&
+           read_word(image, limit + 4u, &body) && is_prologue(body);
+}
+
 /* Whether a relocated word with this address makes it a function start although
  * the word before it is not what entry_shape asks for: it begins with a
  * prologue, it is aligned with nops, or the function before it ends in `b $+4`.
@@ -1097,7 +1108,8 @@ static u32 walk(Image* image, u32 start, u32 limit, u32 mark, bool* changed, u8*
                 break;
             } else if (in.branch_target >= start && in.branch_target < limit) {
                 push(&image->work, in.branch_target);
-            } else if ((entry_shape(image, in.branch_target) || restore_entry(image, in.branch_target)) &&
+            } else if ((entry_shape(image, in.branch_target) || restore_entry(image, in.branch_target) ||
+                        adjacent_entry_body(image, start, limit, a, raw)) &&
                        add_boundary(image, in.branch_target, ORIGIN_TAIL)) {
                 *changed = true;
             }
