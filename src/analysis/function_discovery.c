@@ -18,7 +18,6 @@
  * them. Code that holds a switch whose cases are not known is not split. The
  * passes repeat until the boundary set stops changing. */
 
-#define MAX_PASSES 64
 #define TABLE_SEARCH_WORDS 32
 #define MAX_TABLE_ENTRIES 1024
 
@@ -1548,8 +1547,12 @@ bool dr_discover_image_functions(const DrDiscoveryInput* input, DrNativeSymbols*
      * switch case cannot cut the function before its table is recovered.
      * Gap starts are then admitted only outside known bodies, pointer starts
      * inside one only as seed_pointers says. */
+    /* Each retry discovers at least one previously unseeded text word,
+     * except the single transition to weak seeds. Long runs of adjacent
+     * small functions can expose only one gap per pass. */
     bool settled = false, weak = false;
-    for (int pass = 0; pass < MAX_PASSES && !settled; ++pass) {
+    const size_t limit = (size_t)image.text_words + 2u; /* weak pass and final check */
+    for (size_t pass = 0; pass < limit && !settled; ++pass) {
         bool tails = false;
         image.table_count = 0;
         image.open.count = image.branches.count = 0;
@@ -1569,7 +1572,7 @@ bool dr_discover_image_functions(const DrDiscoveryInput* input, DrNativeSymbols*
             settled = !added;
     }
     if (!settled) {
-        fprintf(stderr, "function discovery did not settle in %d passes\n", MAX_PASSES);
+        fprintf(stderr, "function discovery exceeded the text boundary count\n");
         ok = false;
         goto done;
     }
