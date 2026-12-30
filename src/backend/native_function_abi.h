@@ -372,6 +372,15 @@ DR_NATIVE_INLINE u8* dr_native_mem1(const DrNativeCpu* cpu,u32 ea,unsigned bytes
 #ifndef DR_NATIVE_WRITE_ONLY_MASK
 #define DR_NATIVE_WRITE_ONLY_MASK 0u
 #endif
+DR_NATIVE_INLINE u8* dr_native_locked_cell(const DrNativeCpu* cpu,u32 ea,unsigned bytes) {
+    const u32 offset=ea-0xe0000000u;
+    if((u64)offset+bytes>cpu->locked_cache_size || (offset&4095u)>4096u-bytes)
+        return NULL;
+    if(cpu->locked_cache_pages && cpu->locked_cache_pages[offset>>12])
+        return NULL;
+    return cpu->locked_cache+offset;
+}
+
 DR_NATIVE_INLINE u8* dr_native_direct_span(const DrNativeCpu* cpu,u32 ea,unsigned size,bool store) {
     if(!size || size>4096u || (ea&4095u)>4096u-size ||
        (store && !cpu->direct_stores))return NULL;
@@ -382,7 +391,10 @@ DR_NATIVE_INLINE u8* dr_native_direct_span(const DrNativeCpu* cpu,u32 ea,unsigne
      * only after the full effective segment (including alias) matched.
      * Both mirrors use the live dirty/code map, never a cached decision. */
     u8* segment=cpu->ram_view[ea>>DrNativeViewShift];
-    if(!segment || (store && dr_native_owner(cpu->memory_pages,(ea&0x1fffffffu)>>12)))return NULL;
+    /* Locked L1 is smaller than a view segment. Respect its own page
+     * owners and the same reservation guard as ordinary RAM. */
+    if(!segment)return dr_native_locked_cell(cpu,ea,size);
+    if(store && dr_native_owner(cpu->memory_pages,(ea&0x1fffffffu)>>12))return NULL;
     return segment+(ea&(DrNativeViewBytes-1u));
 #else
     u32 at=(ea&~DR_NATIVE_ADDRESS_ALIAS)-DR_NATIVE_MEMORY_BASE;
@@ -460,15 +472,6 @@ void dr_native_store16(DrNativeCpu*,u32 ea,u32 value,u64 work);
 void dr_native_store32(DrNativeCpu*,u32 ea,u32 value,u64 work);
 u32 dr_native_read_observed(DrNativeCpu*,u32 ea,unsigned bytes,u64 work);
 void dr_native_write_observed(DrNativeCpu*,u32 ea,unsigned bytes,u32 value,u64 work);
-
-DR_NATIVE_INLINE u8* dr_native_locked_cell(const DrNativeCpu* cpu,u32 ea,unsigned bytes) {
-    const u32 offset=ea-0xe0000000u;
-    if((u64)offset+bytes>cpu->locked_cache_size || (offset&4095u)>4096u-bytes)
-        return NULL;
-    if(cpu->locked_cache_pages && cpu->locked_cache_pages[offset>>12])
-        return NULL;
-    return cpu->locked_cache+offset;
-}
 
 /* Keep the common MEM1 hit in the generated body. A flagged page is a
  * candidate only. The width-specific helper still resolves exact owner
