@@ -449,7 +449,10 @@ int dr_native_function_main(int argc, char** argv) {
     /* Static titles may have no REL loader but still need the independent
      * thread-continuation bindings later in this positional interface. */
     const bool omit_rel=argc>=8 && strcmp(argv[6],"0")==0 && strcmp(argv[7],"0")==0;
-    if(argc>=8 && !omit_rel && (!parse_hook(argv[6],&hooks.link) || !parse_hook(argv[7],&hooks.unlink) ||
+    /* A permanently linked module has a link site but no unlink routine.
+     * Keep requiring a valid link whenever either position is supplied. */
+    if(argc>=8 && !omit_rel && (!parse_hook(argv[6],&hooks.link) ||
+                   (strcmp(argv[7],"0") && !parse_hook(argv[7],&hooks.unlink)) ||
                    hooks.link==hooks.unlink))return 1;
     /* Thread continuations do not require a title to have this particular
      * signed timebase-wait loop. An all-zero group explicitly omits it. */
